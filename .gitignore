@@ -1,0 +1,8 @@
+# Build output
+build/
+
+# Local backups hold personal data (journal, notes, sessions) — never commit them
+backups/
+*.json
+
+.DS_Store
