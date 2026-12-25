@@ -68,6 +68,8 @@ struct TaskItem: Codable, Identifiable, Hashable {
     var isEvent = false               // calendar event (errand, appointment…) rather than a focus task
     var durationMinutes: Int?         // nil = automatic (planned pomodoros, or the default event length)
     var color: String?                // nil = automatic (priority / event color)
+    var group: UUID?                  // the bubble it sits in (nil = ungrouped)
+    var order: Double = 0             // its place when tasks are in your own order (drag to change)
 }
 
 extension TaskItem {
@@ -93,6 +95,32 @@ extension TaskItem {
         isEvent = try c.decodeIfPresent(Bool.self, forKey: .isEvent) ?? false
         durationMinutes = try c.decodeIfPresent(Int.self, forKey: .durationMinutes)
         color = try c.decodeIfPresent(String.self, forKey: .color)
+        group = try c.decodeIfPresent(UUID.self, forKey: .group)
+        order = try c.decodeIfPresent(Double.self, forKey: .order) ?? 0
+    }
+}
+
+/// A bubble of tasks (replaces projects). Its place in `AppData.groups` is its order on All Tasks.
+struct TaskGroup: Codable, Identifiable, Hashable {
+    var id = UUID()
+    var name: String
+    var color = "#7C8CF8"
+    var collapsed = false
+
+    static let palette: [(name: String, hex: String)] = [
+        ("Red", "#E5484D"), ("Orange", "#F76B15"), ("Amber", "#E2A336"), ("Green", "#30A46C"),
+        ("Teal", "#12A594"), ("Blue", "#0090FF"), ("Indigo", "#7C8CF8"), ("Purple", "#8E4EC6"),
+        ("Pink", "#D6409F"), ("Gray", "#8B8D98"),
+    ]
+}
+
+extension TaskGroup {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? "Group"
+        color = try c.decodeIfPresent(String.self, forKey: .color) ?? "#7C8CF8"
+        collapsed = try c.decodeIfPresent(Bool.self, forKey: .collapsed) ?? false
     }
 }
 
@@ -152,7 +180,9 @@ struct Distraction: Codable, Identifiable {
 struct AppData: Codable {
     var tasks: [TaskItem] = []
     var sessions: [SessionRecord] = []
-    var projects: [String] = ["Personal", "Work"]
+    var projects: [String] = ["Personal", "Work"]   // legacy: became groups
+    var groups: [TaskGroup] = []
+    var groupsMigrated = false
     var distractions: [Distraction] = []
     var dayNotes: [String: String] = [:]   // "yyyy-MM-dd" → notes for that day
     var notebook = ""                      // legacy: the old Garden notebook (copied into Notes once)
@@ -170,6 +200,8 @@ extension AppData {
         tasks = try c.decodeIfPresent([TaskItem].self, forKey: .tasks) ?? []
         sessions = try c.decodeIfPresent([SessionRecord].self, forKey: .sessions) ?? []
         projects = try c.decodeIfPresent([String].self, forKey: .projects) ?? ["Personal", "Work"]
+        groups = try c.decodeIfPresent([TaskGroup].self, forKey: .groups) ?? []
+        groupsMigrated = try c.decodeIfPresent(Bool.self, forKey: .groupsMigrated) ?? false
         distractions = try c.decodeIfPresent([Distraction].self, forKey: .distractions) ?? []
         dayNotes = try c.decodeIfPresent([String: String].self, forKey: .dayNotes) ?? [:]
         notebook = try c.decodeIfPresent(String.self, forKey: .notebook) ?? ""
@@ -289,6 +321,7 @@ struct Settings: Codable, Equatable {
     var shortcuts: [String: String] = [:]
     // Tasks & data
     var defaultDueHour = 17
+    var dragModifier = "none"            // none | shift | option | command | control: hold it to drag tasks and views
     // Calendar events
     var eventColor = "#7BC47F"           // soft green
     var eventOpacity = 0.22              // background strength, so events sit behind focus tasks
@@ -307,11 +340,214 @@ struct Settings: Codable, Equatable {
     var backupsToKeep = 14
 }
 
-enum TaskFilter: Hashable { case today, all, completed, project(String), tag(String) }
+enum TaskFilter: Hashable { case today, all, completed, group(UUID), tag(String) }
 enum Page: Hashable { case timer, stats, calendar, journal, notes, coin, tasks(TaskFilter) }
-enum TaskSort: String, CaseIterable { case priority = "Priority", due = "Due date", created = "Created", title = "Title" }
+enum TaskSort: String, CaseIterable {
+    case manual = "Your order", priority = "Priority", due = "Due date", created = "Created", title = "Title"
+
+    func inOrder(_ a: TaskItem, _ b: TaskItem) -> Bool {
+        switch self {
+        case .manual:
+            if a.order != b.order { return a.order < b.order }
+            return a.created < b.created
+        case .priority:
+            if a.priority != b.priority { return a.priority.rawValue > b.priority.rawValue }
+            return (a.dueDate ?? .distantFuture) < (b.dueDate ?? .distantFuture)
+        case .due: return (a.dueDate ?? .distantFuture) < (b.dueDate ?? .distantFuture)
+        case .created: return a.created > b.created
+        case .title: return a.title.localizedCaseInsensitiveCompare(b.title) == .orderedAscending
+        }
+    }
+}
+
+extension Page {
+    /// A stable text form, for remembering side views and for dragging a view out of the sidebar.
+    var key: String {
+        switch self {
+        case .timer: "timer"
+        case .stats: "stats"
+        case .calendar: "calendar"
+        case .journal: "journal"
+        case .notes: "notes"
+        case .coin: "coin"
+        case .tasks(.today): "today"
+        case .tasks(.all): "all"
+        case .tasks(.completed): "completed"
+        case .tasks(.group(let id)): "group:" + id.uuidString
+        case .tasks(.tag(let t)): "tag:" + t
+        }
+    }
+
+    init?(key: String) {
+        switch key {
+        case "timer": self = .timer
+        case "stats": self = .stats
+        case "calendar": self = .calendar
+        case "journal": self = .journal
+        case "notes": self = .notes
+        case "coin": self = .coin
+        case "today": self = .tasks(.today)
+        case "all": self = .tasks(.all)
+        case "completed": self = .tasks(.completed)
+        default:
+            if key.hasPrefix("group:"), let id = UUID(uuidString: String(key.dropFirst(6))) { self = .tasks(.group(id)) }
+            else if key.hasPrefix("tag:"), key.count > 4 { self = .tasks(.tag(String(key.dropFirst(4)))) }
+            else { return nil }
+        }
+    }
+
+    func title(_ app: AppState) -> String {
+        switch self {
+        case .timer: "Timer"
+        case .stats: "Statistics"
+        case .calendar: "Calendar"
+        case .journal: "Garden"
+        case .notes: "Notes"
+        case .coin: "Coin Flip"
+        case .tasks(.today): "Today"
+        case .tasks(.all): "All Tasks"
+        case .tasks(.completed): "Completed"
+        case .tasks(.group(let id)): app.group(id)?.name ?? "Group"
+        case .tasks(.tag(let t)): "#" + t
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .timer: "timer"
+        case .stats: "chart-no-axes-column"
+        case .calendar: "calendar"
+        case .journal: "sprout"
+        case .notes: "notepad-text"
+        case .coin: "coins"
+        case .tasks(.today): "sun"
+        case .tasks(.all): "list-todo"
+        case .tasks(.completed): "circle-check"
+        case .tasks(.group): "folder"
+        case .tasks(.tag): "hash"
+        }
+    }
+}
+
+/// What the current drag carries, so drop targets can react before the drop (spring-loading, the side-view zone).
+enum DragKind { case task, page, group }
+
+/// Where a dragged task would land in a list: next to `row` (nil = the end of the list), inside `container`.
+struct DropSpot: Equatable {
+    var container: String
+    var row: UUID?
+    var after = false
+}
+
+struct InSidePaneKey: EnvironmentKey { static let defaultValue = false }
+struct InlineControlsKey: EnvironmentKey { static let defaultValue = false }
+
+/// How many controls the page put in its strip (so the main view only makes room for one when there is one).
+struct PaneItemCountKey: PreferenceKey {
+    static var defaultValue = 0
+    static func reduce(value: inout Int, nextValue: () -> Int) { value += nextValue() }
+}
+extension EnvironmentValues {
+    /// The view is shown in a side view next to the main one: it keeps its controls to itself instead of the window toolbar.
+    var inSidePane: Bool {
+        get { self[InSidePaneKey.self] }
+        set { self[InSidePaneKey.self] = newValue }
+    }
+    /// The main window has no toolbar: pages put their controls in a strip at their own top instead.
+    var inlineControls: Bool {
+        get { self[InlineControlsKey.self] }
+        set { self[InlineControlsKey.self] = newValue }
+    }
+}
+
+/// Toolbar items from the views inside a side view, collected so the side view can show them in its own header.
+struct PaneItemsKey: PreferenceKey {
+    static var defaultValue: [AnyView] = []
+    static func reduce(value: inout [AnyView], nextValue: () -> [AnyView]) { value += nextValue() }
+}
+
+struct PaneToolbar<Items: View>: ViewModifier {
+    @Environment(\.inSidePane) private var inSidePane
+    @Environment(\.inlineControls) private var inline
+    let items: Items
+    func body(content: Content) -> some View {
+        if inSidePane || inline {
+            content
+                .preference(key: PaneItemsKey.self, value: [AnyView(items)])
+                .preference(key: PaneItemCountKey.self, value: 1)
+        } else {
+            content.toolbar { items }
+        }
+    }
+}
+
+struct PaneTitle: ViewModifier {
+    @Environment(\.inSidePane) private var inSidePane
+    @Environment(\.inlineControls) private var inline
+    let title: String
+    func body(content: Content) -> some View {
+        if inSidePane || inline { content } else { content.navigationTitle(title) }
+    }
+}
+
+extension View {
+    /// `.toolbar` for a page: in the window toolbar normally, in the side view's own header when it's a side view.
+    func paneToolbar<Items: View>(@ViewBuilder _ items: () -> Items) -> some View { modifier(PaneToolbar(items: items())) }
+    func paneTitle(_ title: String) -> some View { modifier(PaneTitle(title: title)) }
+}
+
+/// Tracks whether the key you chose to hold for dragging (Settings ▸ Shortcuts) is down.
+final class DragGate: ObservableObject {
+    static let shared = DragGate()
+    @Published private(set) var held = false
+    private var monitor: Any?
+    private var flag: NSEvent.ModifierFlags = []
+
+    /// Called whenever the setting changes. "none" needs no watching, so nothing redraws while you type.
+    func configure(_ setting: String) {
+        let f: NSEvent.ModifierFlags = switch setting {
+        case "shift": .shift
+        case "option": .option
+        case "command": .command
+        case "control": .control
+        default: []
+        }
+        guard f != flag || (monitor == nil && !f.isEmpty) else { return }
+        flag = f
+        if let monitor { NSEvent.removeMonitor(monitor); self.monitor = nil }
+        held = false
+        guard !f.isEmpty else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] e in
+            guard let self else { return e }
+            let down = e.modifierFlags.contains(self.flag)
+            if down != self.held { self.held = down }
+            return e
+        }
+    }
+}
 
 // MARK: - Helpers
+
+extension Font {
+    /// The app's typeface, Familjen Grotesk (bundled, SIL Open Font License), at any weight.
+    static func app(size: CGFloat, weight: Font.Weight = .regular) -> Font {
+        .custom(AppFont.family, size: size).weight(weight)
+    }
+}
+
+enum AppFont {
+    static let family = "Familjen Grotesk"
+    /// Makes the bundled font available to the app (once, at launch).
+    static func register() {
+        guard let url = Bundle.main.url(forResource: "FamiljenGrotesk", withExtension: "ttf", subdirectory: "Fonts") else { return }
+        CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
+    }
+    static func ns(_ size: CGFloat, weight: NSFont.Weight = .regular) -> NSFont {
+        let base = NSFontDescriptor(fontAttributes: [.family: family])
+            .addingAttributes([.traits: [NSFontDescriptor.TraitKey.weight: weight]])
+        return NSFont(descriptor: base, size: size) ?? .systemFont(ofSize: size, weight: weight)
+    }
+}
 
 extension Animation {
     /// The app's one motion curve for UI changes: quick, and settles without bouncing.
@@ -663,7 +899,29 @@ final class AppState: ObservableObject {
     @Published var cycleCount = 0
     @Published var activeTaskID: UUID?
     @Published var focusMode = false
-    @Published var page: Page? = .journal
+    @Published var page: Page? = .journal {
+        didSet {
+            // Opening a view that's already a side view swaps the two, so nothing is shown twice.
+            guard let new = page, new != oldValue, let i = sidePanes.firstIndex(of: new) else { return }
+            if let old = oldValue { sidePanes[i] = old } else { sidePanes.remove(at: i) }
+        }
+    }
+    /// Views shown side by side to the right of the main one.
+    @Published var sidePanes: [Page] = [] {
+        didSet { if sidePanes != oldValue { UserDefaults.standard.set(sidePanes.map(\.key), forKey: "sidePanes") } }
+    }
+    /// True while a view is being dragged out of the sidebar: shows the "open side by side" drop zone.
+    @Published var showPaneDropZone = false
+    /// Set when a drag starts. Not published: nothing needs to redraw for it.
+    var dragKind: DragKind?
+    /// Tasks picked with shift-click, in the order picked. Dragging one of them moves them all.
+    @Published var selectedTasks: [UUID] = []
+    /// The one bubble shown open on All Tasks ("ungrouped" for No group, "" for none).
+    @Published var expandedBubble = UserDefaults.standard.string(forKey: "expandedBubble") ?? "" {
+        didSet { UserDefaults.standard.set(expandedBubble, forKey: "expandedBubble") }
+    }
+    private var springWork: DispatchWorkItem?
+    private var undoDepth = 0
     @Published var newTaskFocus = 0
     @Published var newNoteTrigger = 0
     @Published var backgroundImage: NSImage?
@@ -711,6 +969,9 @@ final class AppState: ObservableObject {
         data = loadData(from: dataURL) ?? AppData()
         today = journalDay()
         migrateNotebook()
+        migrateGroups()
+        sidePanes = (UserDefaults.standard.stringArray(forKey: "sidePanes") ?? []).compactMap(Page.init(key:)).filter(paneExists)
+        DragGate.shared.configure(settings.dragModifier)
         remaining = duration(.work)
         total = remaining
         saveSettings()   // keeps settings.json complete: new options appear, retired ones drop out
@@ -841,6 +1102,7 @@ final class AppState: ObservableObject {
 
     private func settingsChanged(from old: Settings) {
         syncMenu()
+        if old.dragModifier != settings.dragModifier { DragGate.shared.configure(settings.dragModifier) }
         if !running && sessionStart == nil && duration(kind) != total { setKind(kind) }
         if old.theme != settings.theme || old.hideDockIcon != settings.hideDockIcon { applyAppearance() }
         if sitesBlocked && (!settings.blockWebsites || settings.siteBlockMethod != "hosts") && setSites(blocked: false) { sitesBlocked = false }
@@ -1305,9 +1567,8 @@ final class AppState: ObservableObject {
         for w in raw.split(separator: " ").map(String.init) {
             if w.hasPrefix("#"), w.count > 1 { t.tags.append(String(w.dropFirst())) }
             else if w.hasPrefix("@"), w.count > 1 {
-                let p = String(w.dropFirst()).replacingOccurrences(of: "_", with: " ")
-                if !data.projects.contains(p) { data.projects.append(p) }
-                t.project = p
+                let name = String(w.dropFirst()).replacingOccurrences(of: "_", with: " ")
+                t.group = data.groups.first { $0.name.localizedCaseInsensitiveCompare(name) == .orderedSame }?.id ?? addGroup(name)
             }
             else if w.hasPrefix("!"), let n = Int(w.dropFirst()), (0...3).contains(n) { t.priority = Priority(rawValue: n) ?? .none }
             else if w.hasPrefix("~"), let n = Int(w.dropFirst()) { t.plannedPomodoros = max(0, n) }
@@ -1317,13 +1578,14 @@ final class AppState: ObservableObject {
         t.title = words.joined(separator: " ")
         guard !t.title.isEmpty else { return }
         switch context {
-        case .project(let p): if t.project == nil { t.project = p }
+        case .group(let g): if t.group == nil { t.group = g }
         case .tag(let tag): if !t.tags.contains(tag) { t.tags.append(tag) }
         case .today: t.dueDate = defaultDue()
         default: break
         }
         if let due { t.dueDate = due }
-        data.tasks.append(t)
+        t.order = (data.tasks.map(\.order).min() ?? 1) - 1     // new tasks start at the top of your order
+        undoable("Add Task") { data.tasks.append(t) }
     }
 
     /// Adds a line to the running focus session's notes.
@@ -1339,6 +1601,10 @@ final class AppState: ObservableObject {
 
     func toggleDone(_ id: UUID) {
         guard let i = data.tasks.firstIndex(where: { $0.id == id }) else { return }
+        undoable(data.tasks[i].done ? "Mark Not Done" : "Complete Task") { toggleDoneNow(i, id) }
+    }
+
+    private func toggleDoneNow(_ i: Int, _ id: UUID) {
         data.tasks[i].done.toggle()
         if data.tasks[i].done { logToSession("✓ Completed: \(data.tasks[i].title)") }
         let t = data.tasks[i]
@@ -1428,7 +1694,7 @@ final class AppState: ObservableObject {
     }
 
     func deleteTask(_ id: UUID) {
-        data.tasks.removeAll { $0.id == id }
+        undoable("Delete Task") { data.tasks.removeAll { $0.id == id } }
         if activeTaskID == id { activeTaskID = nil }
     }
 
@@ -1440,7 +1706,7 @@ final class AppState: ObservableObject {
             return Calendar.current.isDateInToday(d)
         case .all: return true
         case .completed: return t.done
-        case .project(let p): return t.project == p
+        case .group(let g): return t.group == g
         case .tag(let tag): return t.tags.contains(tag)
         }
     }
@@ -1450,34 +1716,211 @@ final class AppState: ObservableObject {
         return data.tasks.filter { t in
             guard matches(t, f), f == .completed || showDone || !t.done else { return false }
             guard !q.isEmpty else { return true }
-            let hay = ([t.title, t.notes, t.project ?? ""] + t.tags + t.subtasks.map(\.title)).joined(separator: " ").lowercased()
+            let hay = ([t.title, t.notes, group(t.group)?.name ?? ""] + t.tags + t.subtasks.map(\.title)).joined(separator: " ").lowercased()
             return hay.contains(q)
         }.sorted { a, b in
             if a.done != b.done { return !a.done }
-            switch sort {
-            case .priority:
-                if a.priority != b.priority { return a.priority.rawValue > b.priority.rawValue }
-                return (a.dueDate ?? .distantFuture) < (b.dueDate ?? .distantFuture)
-            case .due: return (a.dueDate ?? .distantFuture) < (b.dueDate ?? .distantFuture)
-            case .created: return a.created > b.created
-            case .title: return a.title.localizedCaseInsensitiveCompare(b.title) == .orderedAscending
-            }
+            return sort.inOrder(a, b)
         }
     }
 
-    func renameProject(_ old: String, to new: String) {
-        let n = new.trimmingCharacters(in: .whitespaces)
-        guard !n.isEmpty, !data.projects.contains(n), let i = data.projects.firstIndex(of: old) else { return }
-        data.projects[i] = n
-        for j in data.tasks.indices where data.tasks[j].project == old { data.tasks[j].project = n }
-        if page == .tasks(.project(old)) { page = .tasks(.project(n)) }
+    // MARK: Groups (the bubbles on All Tasks)
+
+    func group(_ id: UUID?) -> TaskGroup? { id.flatMap { g in data.groups.first { $0.id == g } } }
+
+    @discardableResult
+    func addGroup(_ name: String) -> UUID? {
+        let n = name.trimmingCharacters(in: .whitespaces)
+        guard !n.isEmpty else { return nil }
+        if let existing = data.groups.first(where: { $0.name.localizedCaseInsensitiveCompare(n) == .orderedSame }) { return existing.id }
+        let used = Set(data.groups.map(\.color))
+        let color = TaskGroup.palette.first { !used.contains($0.hex) }?.hex ?? TaskGroup.palette[data.groups.count % TaskGroup.palette.count].hex
+        let g = TaskGroup(name: n, color: color)
+        undoable("New Group") { data.groups.append(g) }
+        return g.id
     }
 
-    func deleteProject(_ p: String) {
-        guard confirm("Delete project “\(p)”?", info: "Its tasks are kept, without a project.") else { return }
-        data.projects.removeAll { $0 == p }
-        for j in data.tasks.indices where data.tasks[j].project == p { data.tasks[j].project = nil }
-        if page == .tasks(.project(p)) { page = .tasks(.all) }
+    func updateGroup(_ id: UUID, _ change: (inout TaskGroup) -> Void) {
+        guard let i = data.groups.firstIndex(where: { $0.id == id }) else { return }
+        var g = data.groups[i]
+        change(&g)
+        g.name = g.name.trimmingCharacters(in: .whitespaces)
+        if g.name.isEmpty { g.name = data.groups[i].name }
+        if g != data.groups[i] { data.groups[i] = g }
+    }
+
+    /// Removes the bubble; its tasks stay, ungrouped. ⌘Z brings it back.
+    func deleteGroup(_ id: UUID) {
+        undoable("Delete Group") {
+            data.groups.removeAll { $0.id == id }
+            for j in data.tasks.indices where data.tasks[j].group == id { data.tasks[j].group = nil }
+        }
+        sidePanes.removeAll { $0 == .tasks(.group(id)) }
+        if page == .tasks(.group(id)) { page = .tasks(.all) }
+    }
+
+    /// Moves a bubble to just before another one (nil = to the end).
+    func moveGroup(_ id: UUID, before: UUID?) {
+        guard id != before, let g = group(id) else { return }
+        undoable("Move Group") {
+            var gs = data.groups
+            gs.removeAll { $0.id == id }
+            gs.insert(g, at: before.flatMap { b in gs.firstIndex { $0.id == b } } ?? gs.count)
+            data.groups = gs
+        }
+    }
+
+    /// Projects became groups: each project turns into a bubble holding its tasks. Runs once.
+    private func migrateGroups() {
+        guard !data.groupsMigrated else { return }
+        var d = data
+        for p in d.projects where !d.groups.contains(where: { $0.name == p }) {
+            let used = Set(d.groups.map(\.color))
+            d.groups.append(TaskGroup(name: p, color: TaskGroup.palette.first { !used.contains($0.hex) }?.hex ?? "#7C8CF8"))
+        }
+        for i in d.tasks.indices {
+            if let p = d.tasks[i].project, let g = d.groups.first(where: { $0.name == p }) { d.tasks[i].group = g.id }
+        }
+        // "Your order" starts out as the order the list used to show: priority, then due date.
+        let ranked = d.tasks.sorted { TaskSort.priority.inOrder($0, $1) }
+        let rank = Dictionary(ranked.enumerated().map { ($1.id, Double($0)) }, uniquingKeysWith: { a, _ in a })
+        for i in d.tasks.indices { d.tasks[i].order = rank[d.tasks[i].id] ?? 0 }
+        d.groupsMigrated = true
+        data = d
+    }
+
+    // MARK: Dragging tasks
+
+    /// Drops tasks into a list. The list's section is applied (Today gives them today's date, Completed marks them done,
+    /// a group or tag adopts them, an active list reopens done tasks), then they're placed just before `before`
+    /// in `shown`, the list as it's displayed (nil = at the end). `toGroup` also sets the bubble (.some(nil) = ungrouped).
+    func place(_ ids: [UUID], in filter: TaskFilter, toGroup: UUID?? = nil, before: UUID?, shown: [TaskItem], reorder: Bool = true) {
+        let moving = ids.filter { id in data.tasks.contains { $0.id == id } }
+        guard !moving.isEmpty else { return }
+        undoable(moving.count == 1 ? "Move Task" : "Move Tasks") {
+            for id in moving {
+                guard let i = data.tasks.firstIndex(where: { $0.id == id }) else { continue }
+                switch filter {
+                case .today:
+                    if !(data.tasks[i].dueDate.map { Calendar.current.isDateInToday($0) } ?? false) { move(id, toDay: Date()) }
+                case .completed:
+                    if !data.tasks[i].done { toggleDoneNow(i, id) }
+                case .group(let g): data.tasks[i].group = g
+                case .tag(let t): if !data.tasks[i].tags.contains(t) { data.tasks[i].tags.append(t) }
+                case .all: break
+                }
+                if let i = data.tasks.firstIndex(where: { $0.id == id }) {
+                    if filter != .completed && data.tasks[i].done { toggleDoneNow(i, id) }
+                    if let toGroup { data.tasks[i].group = toGroup }
+                }
+            }
+            if reorder { setOrder(of: moving, before: before, shown: shown) }
+        }
+        if !selectedTasks.isEmpty { selectedTasks = [] }
+    }
+
+    /// Gives the moved tasks order values between their new neighbours in `shown`.
+    private func setOrder(of moving: [UUID], before: UUID?, shown: [TaskItem]) {
+        var rest = shown.filter { !moving.contains($0.id) }
+        // A list sorted some other way (priority, date…) first takes on its displayed order as "your order".
+        if zip(rest, rest.dropFirst()).contains(where: { $0.order >= $1.order }) {
+            for (n, t) in rest.enumerated() {
+                if let i = data.tasks.firstIndex(where: { $0.id == t.id }) { data.tasks[i].order = Double(n) }
+                rest[n].order = Double(n)
+            }
+        }
+        let at = before.flatMap { b in rest.firstIndex { $0.id == b } } ?? rest.count
+        let k = Double(moving.count)
+        let lo = at > 0 ? rest[at - 1].order : (rest.first?.order ?? 0) - k - 1
+        let hi = at < rest.count ? rest[at].order : lo + k + 1
+        for (n, id) in moving.enumerated() {
+            if let i = data.tasks.firstIndex(where: { $0.id == id }) { data.tasks[i].order = lo + (hi - lo) * Double(n + 1) / (k + 1) }
+        }
+    }
+
+    /// A task dropped on a sidebar item: into that list (at its end), or onto the calendar / another view, nothing.
+    @discardableResult
+    func dropOnSidebar(_ ids: [UUID], _ p: Page) -> Bool {
+        guard case .tasks(let f) = p, !ids.isEmpty else { return false }
+        place(ids, in: f, before: nil, shown: tasks(f, search: "", showDone: true, sort: .manual), reorder: f != .all)
+        return true
+    }
+
+    /// The text a drag carries. Called when the drag starts, so drop targets know what's coming.
+    /// Dragging a selected task carries every selected task (shift-click to select several).
+    func dragPayload(task id: UUID) -> String {
+        dragKind = .task
+        let ids = selectedTasks.contains(id) && selectedTasks.count > 1 ? selectedTasks : [id]
+        return ids.map(\.uuidString).joined(separator: "\n")
+    }
+
+    /// Shift- or ⌘-click adds or removes a task from the selection.
+    func toggleSelect(_ id: UUID) {
+        if let i = selectedTasks.firstIndex(of: id) { selectedTasks.remove(at: i) } else { selectedTasks.append(id) }
+    }
+    func dragPayload(group id: UUID) -> String { dragKind = .group; return "group:" + id.uuidString }
+    /// Hovering a dragged task over a sidebar item for a moment opens that view, so you can drop it anywhere in it.
+    func springLoad(_ p: Page?) {
+        springWork?.cancel()
+        springWork = nil
+        guard let p, p != page, dragKind == .task else { return }
+        let w = DispatchWorkItem { [weak self] in self?.page = p }
+        springWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: w)
+    }
+
+    // MARK: Side by side
+
+    private func paneExists(_ p: Page) -> Bool {
+        if case .tasks(.group(let id)) = p { return group(id) != nil }
+        return true
+    }
+
+    func openSide(_ p: Page) {
+        guard p != page, !sidePanes.contains(p), paneExists(p) else { return }
+        withAnimation(motion) {
+            sidePanes.append(p)
+            if sidePanes.count > 3 { sidePanes.removeFirst() }
+        }
+    }
+
+    func closeSide(_ p: Page) { withAnimation(motion) { sidePanes.removeAll { $0 == p } } }
+
+    /// Swaps a side view with the main one.
+    func makeMain(_ p: Page) { page = p }
+
+    // MARK: Undo
+
+    /// Makes a change to tasks and groups that ⌘Z can take back (and ⇧⌘Z redo). Nested calls count as one.
+    func undoable(_ name: String, _ change: () -> Void) {
+        let before = data.tasks, groupsBefore = data.groups
+        undoDepth += 1
+        change()
+        undoDepth -= 1
+        guard undoDepth == 0, let um = NSApp?.keyWindow?.undoManager ?? NSApp?.mainWindow?.undoManager
+                ?? NSApp?.windows.first(where: { $0.isVisible && $0.canBecomeMain })?.undoManager else { return }
+        registerUndo(name, tasks: before, groups: groupsBefore, on: um)
+    }
+
+    /// Only the tasks that changed are put back, so anything else that happened meanwhile (a pomodoro counted) stays.
+    private func registerUndo(_ name: String, tasks before: [TaskItem], groups groupsBefore: [TaskGroup], on um: UndoManager) {
+        let now = Dictionary(data.tasks.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let old = Set(before.map(\.id))
+        let changed = before.filter { now[$0.id] != $0 }
+        let added = data.tasks.map(\.id).filter { !old.contains($0) }
+        guard !changed.isEmpty || !added.isEmpty || groupsBefore != data.groups else { return }
+        um.registerUndo(withTarget: self) { app in
+            let tasksNow = app.data.tasks, groupsNow = app.data.groups
+            var t = app.data.tasks
+            t.removeAll { added.contains($0.id) }
+            for o in changed {
+                if let i = t.firstIndex(where: { $0.id == o.id }) { t[i] = o } else { t.append(o) }
+            }
+            app.data.tasks = t
+            if app.data.groups != groupsBefore { app.data.groups = groupsBefore }
+            app.registerUndo(name, tasks: tasksNow, groups: groupsNow, on: um)
+        }
+        um.setActionName(name)
     }
 
     // MARK: Journal days
@@ -1696,12 +2139,19 @@ struct PomodoroApp: App {
         Window("Pomodoro", id: "main") {
             RootView().environmentObject(app).environmentObject(app.clock)
         }
+        .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1000, height: 700)
         .commands { AppCommands(app: app, menu: app.menu) }
 
         SwiftUI.Settings {
             SettingsView().environmentObject(app).environmentObject(app.clock)
         }
+
+        // A group opened on its own (double-click the top of its bubble).
+        WindowGroup("Group", id: "group", for: UUID.self) { $id in
+            GroupWindow(id: id).environmentObject(app).environmentObject(app.clock)
+        }
+        .defaultSize(width: 520, height: 640)
 
         MenuBarExtra(isInserted: $showMenuBar) {
             MenuBarMenu().environmentObject(app).environmentObject(app.clock)
@@ -1737,10 +2187,17 @@ struct MenuBarLabel: View {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
+    func applicationWillFinishLaunching(_ notification: Notification) { AppFont.register() }
     func applicationDidFinishLaunching(_ notification: Notification) {
         UNUserNotificationCenter.current().delegate = self
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
         AppState.shared.applyAppearance()
+        // ⌘Z after a text field is gone (or was cleared by the app) used to replay typing into text that no longer
+        // exists and crash. Its typing history is dropped once it's done editing; notes keep their own history.
+        NotificationCenter.default.addObserver(forName: NSText.didEndEditingNotification, object: nil, queue: .main) { n in
+            guard let tv = n.object as? NSTextView, !(tv.delegate is NoteEditor.Coordinator) else { return }
+            (tv.undoManager ?? tv.window?.undoManager)?.removeAllActions()
+        }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         !AppState.shared.settings.showMenuBar    // keep the timer alive in the menu bar
@@ -1838,10 +2295,34 @@ struct RootView: View {
     @EnvironmentObject var app: AppState
     @AppStorage("sidebarMode") private var sidebarMode = "full"   // full → compact (icons) → hidden
 
+    @State private var mainHasControls = false
+    /// The launch screen shows once per launch (not again when the window is reopened from the menu bar).
+    static var splashDone = false
+    @State private var splash = !RootView.splashDone
+
     func cycleSidebar() {
         withAnimation(app.motion) {
             sidebarMode = sidebarMode == "full" ? "compact" : sidebarMode == "compact" ? "hidden" : "full"
         }
+    }
+
+    /// Cycles the sidebar (full → icons → hidden). Always in the top-right corner: of the sidebar, or of the window when it's hidden.
+    func sidebarButton() -> some View {
+        Button(action: cycleSidebar) {
+            Image.lucide(sidebarMode == "full" ? "panel-left" : sidebarMode == "compact" ? "panel-left-dashed" : "panel-left-open", size: 16)
+        }
+        .keyboardShortcut("s", modifiers: [.command, .control])
+        .help("Sidebar: \(sidebarMode == "full" ? "full" : sidebarMode == "compact" ? "icons only" : "hidden") — click for \(sidebarMode == "full" ? "icons only" : sidebarMode == "compact" ? "hidden" : "full") (⌃⌘S)")
+        .accessibilityLabel("Sidebar")
+        .modifier(SoftButton())
+    }
+
+    /// Settings. Always in the bottom-right corner: of the sidebar, or of the window when it's hidden.
+    func settingsButton() -> some View {
+        SettingsLink { Image.lucide("settings", size: 16) }
+            .help("Settings (⌘,)")
+            .accessibilityLabel("Settings")
+            .modifier(SoftButton())
     }
 
     var body: some View {
@@ -1851,68 +2332,359 @@ struct RootView: View {
             } else {
                 HStack(spacing: 0) {
                     if sidebarMode != "hidden" {
-                        Sidebar(compact: sidebarMode == "compact")
-                            .frame(width: (sidebarMode == "compact" ? 62 : 220) * app.settings.uiScale)
+                        Sidebar(compact: sidebarMode == "compact", toggle: AnyView(sidebarButton()), settings: AnyView(settingsButton()))
+                            .environmentObject(app)
+                            .frame(width: sidebarMode == "compact" ? 78 : 220 * app.settings.uiScale)
                             .transition(.move(edge: .leading).combined(with: .opacity))
                         Divider()
                     }
-                    NavigationStack {
-                        Group {
-                            switch app.page ?? .journal {
-                            case .timer: TimerScreen()
-                            case .notes: NotesView()
-                            case .stats: StatsView()
-                            case .calendar: CalendarView()
-                            case .journal: JournalView()
-                            case .coin: CoinFlipView()
-                            case .tasks(let f): TaskListView(filter: f)
+                    HStack(spacing: 0) {
+                        NavigationStack {
+                            PageContent(page: app.page ?? .journal)
+                                .id(app.page)
+                                .transition(.asymmetric(insertion: .opacity, removal: .identity))
+                                .safeAreaInset(edge: .top, spacing: 0) {
+                                    // Room for the page's controls (and, with the sidebar hidden, the window buttons).
+                                    Color.clear.frame(height: 58 * app.settings.uiScale)
+                                }
+                        }
+                        .environment(\.inlineControls, true)
+                        .toolbar(.hidden, for: .windowToolbar)
+                        .overlayPreferenceValue(PaneItemsKey.self, alignment: .top) { items in
+                            // The page header: its title on the left, its few controls on the right, one calm row.
+                            HStack(spacing: 12) {
+                                Text((app.page ?? .journal).title(app))
+                                    .font(.app(size: 24 * app.settings.uiScale, weight: .semibold))
+                                    .lineLimit(1)
+                                    .padding(.leading, sidebarMode == "hidden" ? 70 : 0)   // clear of the window's buttons
+                                    .id(app.page)
+                                    .transition(.opacity)
+                                Spacer(minLength: 12)
+                                HStack(spacing: 12) {
+                                    ForEach(items.indices, id: \.self) { items[$0] }
+                                }
+                                .controlSize(.small)
+                                .buttonStyle(.borderless)
+                                .labelStyle(.iconOnly)
+                                .foregroundStyle(Color.primary.opacity(0.7))   // soft, not the accent red
+                                .tint(Color.primary.opacity(0.7))
+                                if sidebarMode == "hidden" { sidebarButton() }
+                            }
+                            .padding(.horizontal, 28)
+                            .padding(.top, 6)
+                            .frame(height: 58 * app.settings.uiScale)
+                        }
+                        .onPreferenceChange(PaneItemCountKey.self) { n in mainHasControls = n > 0 }
+                        .animation(app.settings.reduceMotion ? nil : .easeOut(duration: 0.14), value: app.page)
+                        .frame(minWidth: 300 * app.settings.uiScale, maxWidth: .infinity)
+                        .overlay(alignment: .bottomTrailing) {
+                            if sidebarMode == "hidden" { settingsButton().padding(12) }
+                        }
+                        .overlay(alignment: .bottomLeading) {
+                            if sidebarMode == "hidden" {
+                                GrowingFlower(size: CGSize(width: 80, height: 104))
+                                    .padding(10)
                             }
                         }
-                        .id(app.page)
-                        .transition(.asymmetric(insertion: .opacity, removal: .identity))
-                    }
-                    .animation(app.settings.reduceMotion ? nil : .easeOut(duration: 0.14), value: app.page)
-                    .frame(maxWidth: .infinity)
-                    .overlay(alignment: .bottomLeading) {
-                        if sidebarMode == "hidden" {
-                            GrowingFlower(size: CGSize(width: 80, height: 104))
-                                .padding(10)
+                        ForEach(app.sidePanes, id: \.self) { p in
+                            Divider()
+                            SidePane(page: p)
+                                .frame(minWidth: 260 * app.settings.uiScale, maxWidth: .infinity)
+                                .transition(.move(edge: .trailing).combined(with: .opacity))
                         }
                     }
-                }
-                .toolbar {
-                    ToolbarItemGroup(placement: .navigation) {
-                        Button(action: cycleSidebar) {
-                            Label("Sidebar", lucide: sidebarMode == "full" ? "panel-left"
-                                                        : sidebarMode == "compact" ? "panel-left-dashed" : "panel-left-open", size: 16)
-                        }
-                        .keyboardShortcut("s", modifiers: [.command, .control])
-                        .help("Sidebar: \(sidebarMode == "full" ? "full" : sidebarMode == "compact" ? "icons only" : "hidden") — click for \(sidebarMode == "full" ? "icons only" : sidebarMode == "compact" ? "hidden" : "full") (⌃⌘S)")
-                        SettingsLink { Label("Settings", lucide: "settings", size: 16) }
-                            .help("Settings (⌘,)")
+                    .overlay(alignment: .trailing) {
+                        if app.showPaneDropZone { PaneDropZone().transition(.opacity) }
                     }
+                    .animation(app.motion, value: app.showPaneDropZone)
                 }
             }
         }
-        .font(.system(size: 13 * app.settings.uiScale))
+        .ignoresSafeArea(.container, edges: .top)
+        .coordinateSpace(name: "root")
+        .overlay { PageDragChip() }
+        .overlay {
+            if splash && !app.settings.reduceMotion {
+                SplashView(shown: $splash).transition(.opacity)
+            }
+        }
+        .onAppear { RootView.splashDone = true }
+        .font(.app(size: 14 * app.settings.uiScale))
         .tint(Color(hex: app.settings.accentColor))
+        .buttonBorderShape(.capsule)
         .frame(minWidth: 560, minHeight: 460)
     }
 }
 
-struct SidebarLabelStyle: LabelStyle {
-    let compact: Bool
-    func makeBody(configuration: Configuration) -> some View {
-        if compact { configuration.icon.frame(maxWidth: .infinity).padding(.vertical, 3) } else { Label(configuration) }
+/// One page of the app, in the main area, a side view or its own window.
+/// Quiet icon buttons: soft white, not the accent color.
+struct SoftButton: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .buttonStyle(.borderless)
+            .foregroundStyle(Color.primary.opacity(0.65))
+            .tint(Color.primary.opacity(0.65))
+    }
+}
+
+/// One page of the app, in the main area, a side view or its own window.
+struct PageContent: View {
+    let page: Page
+    var body: some View {
+        switch page {
+        case .timer: TimerScreen()
+        case .notes: NotesView()
+        case .stats: StatsView()
+        case .calendar: CalendarView()
+        case .journal: JournalView()
+        case .coin: CoinFlipView()
+        case .tasks(let f): TaskListView(filter: f)
+        }
+    }
+}
+
+/// A view shown next to the main one. Its header holds the view's own controls, "make main" and close.
+struct SidePane: View {
+    @EnvironmentObject var app: AppState
+    let page: Page
+
+    var body: some View {
+        let scale = app.settings.uiScale
+        VStack(spacing: 0) {
+            Color.clear.frame(height: 34 * scale)
+            Divider()
+            PageContent(page: page)
+                .environment(\.inSidePane, true)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .transformPreference(PaneItemCountKey.self) { $0 = 0 }
+        .overlayPreferenceValue(PaneItemsKey.self, alignment: .top) { items in
+            HStack(spacing: 8) {
+                Image.lucide(page.icon, size: 13).foregroundStyle(.secondary)
+                Text(page.title(app)).font(.app(size: 12 * scale, weight: .semibold)).lineLimit(1)
+                    .truncationMode(.tail)
+                    .layoutPriority(-1)
+                Spacer(minLength: 4)
+                HStack(spacing: 6) {
+                    ForEach(items.indices, id: \.self) { items[$0] }
+                }
+                .labelStyle(.iconOnly)
+                .controlSize(.small)
+                .fixedSize()
+                Button { app.makeMain(page) } label: { Image.lucide("panel-left", size: 13) }
+                    .help("Make this the main view")
+                    .accessibilityLabel("Make \(page.title(app)) the main view")
+                Button { app.closeSide(page) } label: { Image.lucide("x", size: 13) }
+                    .help("Close this side view")
+                    .accessibilityLabel("Close \(page.title(app))")
+            }
+            .buttonStyle(.borderless)
+            .foregroundStyle(Color.primary.opacity(0.7))
+            .tint(Color.primary.opacity(0.7))
+            .padding(.horizontal, 10)
+            .frame(height: 34 * scale)
+            .contentShape(Rectangle())
+            .onTapGesture(count: 2) { app.makeMain(page) }
+        }
+    }
+}
+
+/// Appears at the right edge while a view is dragged out of the sidebar. Drop on it to open that view side by side.
+/// A view being dragged out of the sidebar. The sidebar moves it itself (not a system drag), so a click
+/// that wobbles a few points is still a click: the drag only starts past `threshold`, like dnd-kit's
+/// activation distance or a Mac sidebar.
+final class PageDrag: ObservableObject {
+    static let shared = PageDrag()
+    static let threshold: CGFloat = 6
+    @Published var page: Page?
+    @Published var point: CGPoint = .zero
+    /// Where the "open side by side" zone is, in the window's "root" coordinate space.
+    var zone: CGRect = .zero
+    var overZone: Bool { page != nil && zone.insetBy(dx: -20, dy: 0).contains(point) }
+
+    /// Returns true while this gesture is a drag (past the threshold).
+    func changed(_ p: Page, _ v: DragGesture.Value, allowed: Bool) -> Bool {
+        if page == nil {
+            guard allowed, hypot(v.translation.width, v.translation.height) >= Self.threshold else { return false }
+            page = p
+            AppState.shared.springLoad(nil)
+            withAnimation(AppState.shared.motion) { AppState.shared.showPaneDropZone = true }
+        }
+        point = v.location
+        return true
+    }
+
+    /// Ends the gesture. Returns true if it was a click.
+    func ended(_ p: Page) -> Bool {
+        guard let dragged = page else { return true }
+        if overZone { AppState.shared.openSide(dragged) }
+        page = nil
+        withAnimation(AppState.shared.motion) { AppState.shared.showPaneDropZone = false }
+        return false
+    }
+}
+
+struct PaneDropZone: View {
+    @EnvironmentObject var app: AppState
+    @ObservedObject private var drag = PageDrag.shared
+
+    var body: some View {
+        let targeted = drag.overZone
+        VStack(spacing: 8) {
+            Image.lucide("panel-left", size: 22).scaleEffect(x: -1)
+            Text("Drop to open\nside by side").multilineTextAlignment(.center)
+        }
+        .font(.app(size: 12 * app.settings.uiScale, weight: .medium))
+        .foregroundStyle(Color.accentColor)
+        .frame(width: 150 * app.settings.uiScale)
+        .frame(maxHeight: .infinity)
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(.regularMaterial))
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.accentColor.opacity(targeted ? 0.25 : 0.1)))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
+            .strokeBorder(Color.accentColor.opacity(targeted ? 0.9 : 0.5), style: StrokeStyle(lineWidth: 1.5, dash: [6, 4])))
+        .scaleEffect(targeted ? 1.02 : 1)
+        .animation(app.motion, value: targeted)
+        .padding(10)
+        .background(GeometryReader { g in
+            Color.clear
+                .onAppear { drag.zone = g.frame(in: .named("root")) }
+                .onChange(of: g.frame(in: .named("root"))) { _, f in drag.zone = f }
+        })
+    }
+}
+
+/// The view being dragged out of the sidebar, under the pointer.
+struct PageDragChip: View {
+    @EnvironmentObject var app: AppState
+    @ObservedObject private var drag = PageDrag.shared
+    var body: some View {
+        if let p = drag.page {
+            Label(p.title(app), lucide: p.icon, size: 14)
+                .font(.app(size: 13, weight: .medium))
+                .padding(.horizontal, 12).padding(.vertical, 7)
+                .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(.regularMaterial))
+                .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Color.primary.opacity(0.15)))
+                .shadow(color: .black.opacity(0.2), radius: 8, y: 3)
+                .position(x: drag.point.x + 40, y: drag.point.y)
+                .allowsHitTesting(false)
+        }
+    }
+}
+
+/// The Mac's translucent sidebar material.
+struct SidebarMaterial: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let v = NSVisualEffectView()
+        v.material = .sidebar
+        v.blendingMode = .behindWindow
+        v.state = .followsWindowActiveState
+        return v
+    }
+    func updateNSView(_ v: NSVisualEffectView, context: Context) {}
+}
+
+/// The launch screen: the app icon fades in, then everything fades over to the app (already loaded underneath).
+struct SplashView: View {
+    @Binding var shown: Bool
+    @State private var logo = false
+
+    var body: some View {
+        ZStack {
+            Color(nsColor: .windowBackgroundColor)
+            Image(nsImage: NSApp.applicationIconImage)
+                .resizable()
+                .frame(width: 112, height: 112)
+                .shadow(color: .black.opacity(0.18), radius: 12, y: 4)
+                .opacity(logo ? 1 : 0)
+                .scaleEffect(logo ? 1 : 0.94)
+        }
+        .ignoresSafeArea()
+        .onAppear {
+            withAnimation(.easeOut(duration: 0.45)) { logo = true }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.95) {
+                withAnimation(.easeInOut(duration: 0.45)) { shown = false }
+            }
+        }
+    }
+}
+
+/// Reads the text of dropped items, then calls back on the main thread.
+func loadDropped(_ providers: [NSItemProvider], _ done: @escaping ([String]) -> Void) {
+    let group = DispatchGroup()
+    var out: [String] = []
+    let lock = NSLock()
+    for p in providers where p.canLoadObject(ofClass: NSString.self) {
+        group.enter()
+        _ = p.loadObject(ofClass: NSString.self) { obj, _ in
+            if let s = obj as? String { lock.lock(); out.append(s); lock.unlock() }
+            group.leave()
+        }
+    }
+    group.notify(queue: .main) { done(out) }
+}
+
+/// A group in a window of its own.
+struct GroupWindow: View {
+    @EnvironmentObject var app: AppState
+    let id: UUID?
+
+    var body: some View {
+        Group {
+            if let id, app.group(id) != nil {
+                NavigationStack { TaskListView(filter: .group(id)) }
+            } else {
+                Text("This group was deleted").foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .font(.app(size: 14 * app.settings.uiScale))
+        .tint(Color(hex: app.settings.accentColor))
+        .buttonBorderShape(.capsule)
+        .frame(minWidth: 380, minHeight: 320)
+    }
+}
+
+/// Sidebar items take dropped tasks (and open after a moment of hovering, so you can drop exactly where you want).
+struct SidebarDrop: DropDelegate {
+    let app: AppState
+    let page: Page
+    @Binding var targeted: Page?
+
+    func validateDrop(info: DropInfo) -> Bool { info.hasItemsConforming(to: [.text]) }
+    func dropEntered(info: DropInfo) {
+        guard app.dragKind == .task else { return }
+        targeted = page
+        app.springLoad(page)
+    }
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        guard app.dragKind == .task else { return DropProposal(operation: .forbidden) }
+        if case .tasks = page { return DropProposal(operation: .move) }
+        return DropProposal(operation: .copy)
+    }
+    func dropExited(info: DropInfo) {
+        if targeted == page { targeted = nil }
+        app.springLoad(nil)
+    }
+    func performDrop(info: DropInfo) -> Bool {
+        targeted = nil
+        app.springLoad(nil)
+        guard app.dragKind == .task else { return false }
+        let page = self.page
+        loadDropped(info.itemProviders(for: [.text])) { app.dropOnSidebar(droppedIDs($0), page) }
+        return true
     }
 }
 
 struct Sidebar: View {
     @EnvironmentObject var app: AppState
+    @Environment(\.openWindow) private var openWindow
     var compact = false
-    @State private var newProject = ""
-    @State private var renaming: String?
+    var toggle: AnyView? = nil
+    var settings: AnyView? = nil
+    @State private var newGroup = ""
+    @State private var renaming: UUID?
     @State private var renameText = ""
+    @State private var dropTarget: Page?
 
     /// All badge counts in one pass over the tasks.
     var counts: [TaskFilter: Int] {
@@ -1924,108 +2696,244 @@ struct Sidebar: View {
                 continue
             }
             c[.all, default: 0] += 1
-            if let p = t.project { c[.project(p), default: 0] += 1 }
+            if let g = t.group { c[.group(g), default: 0] += 1 }
             if let d = t.dueDate, cal.isDateInToday(d) { c[.today, default: 0] += 1 }
         }
         return c
     }
 
     func item(_ title: String, _ icon: String, _ page: Page, badge: Int = 0, overdue: Int = 0) -> some View {
-        let warning = Image.lucide("triangle-alert", size: 11)
-            .foregroundStyle(.orange)
-        return Label {
-            HStack(spacing: 5) {
-                Text(title)
-                if overdue > 0 { warning }
-            }
-        } icon: {
-            Image.lucide(icon, size: 16)
-                .overlay(alignment: .topTrailing) { if compact && overdue > 0 { warning.offset(x: 6, y: -4) } }
+        SidebarRow(page: page, title: title, compact: compact, badge: badge, overdue: overdue, dropTarget: $dropTarget) {
+            Image.lucide(icon, size: compact ? 19 : 16)
         }
-            .labelStyle(SidebarLabelStyle(compact: compact))
-            .badge(compact ? 0 : badge)
-            .help(overdue > 0 ? "\(title) — \(overdue) late item\(overdue == 1 ? "" : "s") from earlier days" : compact ? title : "")
-            .accessibilityLabel(overdue > 0 ? "\(title), \(overdue) late" : title)
-            .tag(page)
+        .contextMenu {
+            Button("Open Side by Side") { app.openSide(page) }
+                .disabled(app.page == page || app.sidePanes.contains(page))
+        }
+    }
+
+    @ViewBuilder func header(_ title: String) -> some View {
+        if compact {
+            Divider().padding(.horizontal, 14).padding(.vertical, 4)
+        } else {
+            Text(title)
+                .font(.app(size: 11 * app.settings.uiScale, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .padding(.leading, 10).padding(.top, 12).padding(.bottom, 3)
+        }
     }
 
     var body: some View {
         let counts = self.counts
         func count(_ f: TaskFilter) -> Int { counts[f] ?? 0 }
         let tinted = app.settings.focusSidebarTint && app.focusActive
-        return List(selection: Binding(get: { app.page }, set: { p in if app.page != p { app.page = p } })) {
-            Section {
-                item("Garden", "sprout", .journal)
-                item("Notes", "notepad-text", .notes)
-                item("Statistics", "chart-no-axes-column", .stats)
-            } header: { if !compact { Text("Journal") } }
-            Section {
-                item("Timer", "timer", .timer)
-                item("Coin Flip", "coins", .coin)
-            } header: { if !compact { Text("Focus") } }
-            Section {
-                item("Calendar", "calendar", .calendar)
-                item("Today", "sun", .tasks(.today), badge: count(.today))
-                item("All Tasks", "list-todo", .tasks(.all), badge: count(.all), overdue: app.overdueCount)
-                item("Completed", "circle-check", .tasks(.completed))
-            } header: { if !compact { Text("Tasks") } }
-            if !compact {
-            Section("Projects") {
-                ForEach(app.data.projects, id: \.self) { p in
-                    Label(p, lucide: "folder", size: 16).badge(count(.project(p))).tag(Page.tasks(.project(p)))
-                        .contextMenu {
-                            Button("Rename…") { renameText = p; renaming = p }
-                            Button("Delete…", role: .destructive) { app.deleteProject(p) }
+        return VStack(spacing: 0) {
+            if let toggle {
+                // The ledge: the window's buttons on the left, the sidebar button in the top-right corner.
+                Group {
+                    if compact {
+                        VStack(spacing: 6) {
+                            Color.clear.frame(height: 22)
+                            HStack { Spacer(); toggle }.padding(.trailing, 10)
                         }
-                }
-                TextField("New project…", text: $newProject)
-                    .textFieldStyle(.plain)
-                    .onSubmit {
-                        let p = newProject.trimmingCharacters(in: .whitespaces)
-                        if !p.isEmpty && !app.data.projects.contains(p) { app.data.projects.append(p) }
-                        newProject = ""
-                    }
-            }
-            if !app.allTags.isEmpty {
-                Section("Tags") {
-                    ForEach(app.allTags, id: \.self) { t in
-                        Label(t, lucide: "hash", size: 16).tag(Page.tasks(.tag(t)))
+                        .padding(.bottom, 8)
+                    } else {
+                        HStack { Spacer(); toggle }.padding(.trailing, 12).frame(height: 38)
                     }
                 }
+                .frame(maxWidth: .infinity)
+                .background(Color.primary.opacity(0.04))
+                Divider().opacity(0.6)
             }
+            ScrollView {
+                VStack(alignment: compact ? .center : .leading, spacing: compact ? 6 : 1) {
+                    header("Journal")
+                    item("Garden", "sprout", .journal)
+                    item("Notes", "notepad-text", .notes)
+                    item("Statistics", "chart-no-axes-column", .stats)
+                    header("Focus")
+                    item("Timer", "timer", .timer)
+                    item("Coin Flip", "coins", .coin)
+                    header("Tasks")
+                    item("Calendar", "calendar", .calendar)
+                    item("Today", "sun", .tasks(.today), badge: count(.today))
+                    item("All Tasks", "list-todo", .tasks(.all), badge: count(.all), overdue: app.overdueCount)
+                    item("Completed", "circle-check", .tasks(.completed))
+                    if !compact {
+                        header("Groups")
+                        ForEach(app.data.groups) { g in groupRow(g, badge: count(.group(g.id))) }
+                        TextField("New group…", text: $newGroup)
+                            .textFieldStyle(.plain)
+                            .padding(.horizontal, 10).padding(.vertical, 5)
+                            .onSubmit {
+                                app.addGroup(newGroup)
+                                newGroup = ""
+                            }
+                        if !app.allTags.isEmpty {
+                            header("Tags")
+                            ForEach(app.allTags, id: \.self) { t in
+                                SidebarRow(page: .tasks(.tag(t)), title: t, compact: false, dropTarget: $dropTarget) {
+                                    Image.lucide("hash", size: 16)
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, compact ? 0 : 8)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: compact ? .center : .leading)
             }
-        }
-        .listStyle(.sidebar)
-        .scrollContentBackground(tinted ? .hidden : .automatic)
-        .background(tinted ? Color(hex: app.settings.focusSidebarColor).opacity(app.settings.focusSidebarOpacity) : Color.clear)
-        .safeAreaInset(edge: .bottom) {
+            .scrollIndicators(.never)
             VStack(alignment: compact ? .center : .leading, spacing: 2) {
-            GrowingFlower(minimal: compact, size: compact ? CGSize(width: 34, height: 50) : CGSize(width: 96, height: 124))
-                .padding(.leading, compact ? 0 : 14)
-            if tinted && compact {
-                Circle()
-                    .fill(Color(hex: app.settings.focusSidebarColor))
-                    .frame(width: 8, height: 8)
-                    .padding(12)
-                    .help(app.running ? "Focus session in progress" : "Focus session paused")
-            } else if tinted {
-                HStack(spacing: 8) {
-                    Circle().fill(Color(hex: app.settings.focusSidebarColor)).frame(width: 8, height: 8)
-                    Text(app.running ? "Focus session in progress" : "Focus session paused")
+                GrowingFlower(minimal: compact, size: compact ? CGSize(width: 34, height: 50) : CGSize(width: 96, height: 124))
+                    .padding(.leading, compact ? 0 : 14)
+                if tinted && compact {
+                    Circle()
+                        .fill(Color(hex: app.settings.focusSidebarColor))
+                        .frame(width: 8, height: 8)
+                        .padding(12)
+                        .help(app.running ? "Focus session in progress" : "Focus session paused")
+                } else if tinted {
+                    HStack(spacing: 8) {
+                        Circle().fill(Color(hex: app.settings.focusSidebarColor)).frame(width: 8, height: 8)
+                        Text(app.running ? "Focus session in progress" : "Focus session paused")
+                    }
+                    .font(.app(size: 11 * app.settings.uiScale, weight: .medium))
+                    .foregroundStyle(Color(hex: app.settings.focusSidebarColor))
+                    .padding(8)
                 }
-                .font(.system(size: 11 * app.settings.uiScale, weight: .medium))
-                .foregroundStyle(Color(hex: app.settings.focusSidebarColor))
-                .padding(8)
-            }
             }
             .frame(maxWidth: .infinity, alignment: compact ? .center : .leading)
+            .overlay(alignment: .bottomTrailing) {
+                if !compact, let settings { settings.padding(12) }   // Settings: bottom-right corner
+            }
+            if compact, let settings {
+                HStack { Spacer(); settings }.padding(.trailing, 10).padding(.bottom, 10)
+            }
         }
+        .background(tinted ? Color(hex: app.settings.focusSidebarColor).opacity(app.settings.focusSidebarOpacity) : Color.clear)
+        .background(SidebarMaterial().ignoresSafeArea())
         .animation(app.motion, value: tinted)
-        .alert("Rename project", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
+        .alert("Rename group", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
             TextField("Name", text: $renameText)
-            Button("Rename") { if let r = renaming { app.renameProject(r, to: renameText) }; renaming = nil }
+            Button("Rename") { if let r = renaming { app.updateGroup(r) { $0.name = renameText } }; renaming = nil }
             Button("Cancel", role: .cancel) { renaming = nil }
         }
+    }
+
+    func groupRow(_ g: TaskGroup, badge: Int) -> some View {
+        let sz = 16 * app.settings.uiScale
+        return SidebarRow(page: .tasks(.group(g.id)), title: g.name, compact: false, badge: badge, dropTarget: $dropTarget) {
+            Circle().fill(Color(hex: g.color)).frame(width: sz * 0.6, height: sz * 0.6).frame(width: sz, height: sz)
+        }
+        .contextMenu {
+            Button("Rename…") { renameText = g.name; renaming = g.id }
+            Menu("Color") {
+                ForEach(TaskGroup.palette, id: \.hex) { c in
+                    Button(c.name) { app.updateGroup(g.id) { $0.color = c.hex } }
+                }
+            }
+            Divider()
+            Button("Open in New Window") { openWindow(id: "group", value: g.id) }
+            Button("Open Side by Side") { app.openSide(.tasks(.group(g.id))) }
+                .disabled(app.page == .tasks(.group(g.id)) || app.sidePanes.contains(.tasks(.group(g.id))))
+            Divider()
+            Button("Delete Group", role: .destructive) { app.deleteGroup(g.id) }
+        }
+    }
+}
+
+/// One sidebar item. A press that moves less than a few points is a click (it never gets lost to a drag);
+/// moving further drags the view out to open side by side. Tasks can be dropped on it.
+struct SidebarRow<Icon: View>: View {
+    @EnvironmentObject var app: AppState
+    @ObservedObject private var gate = DragGate.shared
+    let page: Page
+    let title: String
+    let compact: Bool
+    var badge = 0
+    var overdue = 0
+    @Binding var dropTarget: Page?
+    @ViewBuilder var icon: Icon
+    @State private var hover = false
+    @State private var pressed = false
+
+    var selected: Bool { app.page == page }
+
+    var body: some View {
+        let scale = app.settings.uiScale
+        let accent = Color.accentColor
+        Group {
+            if compact { tile(scale) } else { row(scale) }
+        }
+        .contentShape(Rectangle())
+        .gesture(
+            DragGesture(minimumDistance: 0, coordinateSpace: .named("root"))
+                .onChanged { v in
+                    if !pressed { pressed = true }
+                    _ = PageDrag.shared.changed(page, v, allowed: app.settings.dragModifier == "none" || gate.held)
+                }
+                .onEnded { _ in
+                    pressed = false
+                    if PageDrag.shared.ended(page), app.page != page { app.page = page }
+                }
+        )
+        .onHover { hover = $0 }
+        .onDrop(of: [.text], delegate: SidebarDrop(app: app, page: page, targeted: $dropTarget))
+        .help(overdue > 0 ? "\(title) — \(overdue) late item\(overdue == 1 ? "" : "s") from earlier days" : compact ? title : "")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(overdue > 0 ? "\(title), \(overdue) late" : title)
+        .accessibilityValue(badge > 0 ? "\(badge)" : "")
+        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAction { app.page = page }
+        .tint(accent)
+    }
+
+    var fill: Color {
+        if dropTarget == page { return Color.accentColor.opacity(0.3) }
+        if selected { return Color.accentColor.opacity(0.24) }
+        if pressed { return Color.primary.opacity(0.1) }
+        return Color.primary.opacity(hover ? 0.05 : 0)
+    }
+
+    func row(_ scale: Double) -> some View {
+        HStack(spacing: 8) {
+            icon.foregroundStyle(Color.accentColor).frame(width: 18 * scale)
+            Text(title).lineLimit(1)
+            if overdue > 0 { Image.lucide("triangle-alert", size: 11).foregroundStyle(.orange) }
+            Spacer(minLength: 4)
+            if badge > 0 { Text("\(badge)").monospacedDigit().foregroundStyle(.secondary).font(.app(size: 12 * scale)) }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(fill))
+        .animation(.easeOut(duration: 0.12), value: selected)
+    }
+
+    /// Icons-only sidebar: each item is a small bevelled square, a shade darker than the sidebar.
+    func tile(_ scale: Double) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
+        return icon
+            .foregroundStyle(selected ? Color.accentColor : Color.primary.opacity(0.8))
+            .frame(width: 48, height: 42)
+            .background(shape.fill(Color.black.opacity(0.12)))
+            .background(shape.fill(fill))
+            .overlay(shape.strokeBorder(LinearGradient(colors: [Color.white.opacity(0.10), Color.black.opacity(0.22)],
+                                                       startPoint: .top, endPoint: .bottom), lineWidth: 1))
+            .overlay(selected ? shape.strokeBorder(Color.accentColor.opacity(0.55), lineWidth: 1) : nil)
+            .overlay(alignment: .topTrailing) {
+                if overdue > 0 {
+                    Image.lucide("triangle-alert", size: 10).foregroundStyle(.orange).offset(x: 3, y: -3)
+                } else if badge > 0 {
+                    Text("\(badge)").font(.app(size: 9, weight: .semibold)).monospacedDigit()
+                        .padding(.horizontal, 4).padding(.vertical, 1)
+                        .background(Capsule().fill(Color.secondary.opacity(0.35)))
+                        .offset(x: 4, y: -4)
+                }
+            }
+            .scaleEffect(pressed ? 0.96 : 1)
+            .animation(.easeOut(duration: 0.1), value: pressed)
+            .animation(.easeOut(duration: 0.12), value: selected)
     }
 }
 
@@ -2042,8 +2950,8 @@ struct BackgroundLayer: View {
             }
             if s.tintBackground { app.sessionColor.opacity(0.08) }
         }
-        .ignoresSafeArea()
         .clipped()
+        .ignoresSafeArea()      // runs under the page header too, so the page is one surface
         .accessibilityHidden(true)
     }
 }
@@ -2066,7 +2974,7 @@ struct TimerDisplay: View {
     var labels: some View {
         VStack(spacing: size * 0.02) {
             Text(app.openEnded ? "Uninterrupted" : app.kind.title)
-                .font(.system(size: size * 0.055 * app.settings.uiScale, weight: .semibold))
+                .font(.app(size: size * 0.055 * app.settings.uiScale, weight: .semibold))
                 .foregroundStyle(app.sessionColor)
             Text(app.timeString)
                 .font(.system(size: size * 0.2 * app.settings.timerScale, weight: weight, design: design))
@@ -2075,7 +2983,7 @@ struct TimerDisplay: View {
                 .lineLimit(1)
             if let t = app.activeTask {
                 Text(t.title)
-                    .font(.system(size: size * 0.045 * app.settings.uiScale))
+                    .font(.app(size: size * 0.045 * app.settings.uiScale))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .frame(maxWidth: size * 0.7)
@@ -2161,8 +3069,6 @@ struct SessionDots: View {
                         .frame(width: 10, height: 10)
                 }
             }
-            Text("Today: \(app.pomodorosToday) of \(app.settings.dailyGoal) pomodoros")
-                .foregroundStyle(.secondary)
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(app.cycleCount % (every + 1)) of \(every) sessions until long break. \(app.pomodorosToday) of \(app.settings.dailyGoal) pomodoros today.")
@@ -2171,8 +3077,16 @@ struct SessionDots: View {
 
 struct TimerScreen: View {
     @EnvironmentObject var app: AppState
+    @AppStorage("sidebarMode") private var sidebarMode = "full"
 
-    var openTasks: [TaskItem] { app.tasks(.all, search: "", showDone: false, sort: .priority) }
+    var openTasks: [TaskItem] { app.tasks(.all, search: "", showDone: false, sort: .manual) }
+
+    var currentPreset: String? {
+        app.settings.presets.first { p in
+            p.work == app.settings.workMinutes && p.shortBreak == app.settings.shortBreakMinutes
+                && p.longBreak == app.settings.longBreakMinutes && p.longEvery == app.settings.longBreakEvery
+        }?.name
+    }
 
     var body: some View {
         ZStack {
@@ -2195,44 +3109,51 @@ struct TimerScreen: View {
                     TimerControls()
                     if app.settings.showSessionDots { SessionDots() }
 
-                    Picker("Working on", selection: $app.activeTaskID) {
-                        Text("No task").tag(UUID?.none)
-                        ForEach(openTasks) { t in
-                            Text("\(t.title)  ·  \(t.completedPomodoros)/\(t.plannedPomodoros)").tag(Optional(t.id))
+                    // What you're working on and how long: one quiet group under the timer.
+                    VStack(spacing: 14) {
+                        HStack(spacing: 14) {
+                            Picker("Working on", selection: $app.activeTaskID) {
+                                Text("No task").tag(UUID?.none)
+                                ForEach(openTasks) { t in Text(t.title).tag(Optional(t.id)) }
+                            }
+                            .labelsHidden()
+                            .frame(maxWidth: 260)
+                            .help("The task this session counts toward")
+                            Menu {
+                                ForEach(app.settings.presets) { p in Button(p.name) { app.apply(p) } }
+                            } label: {
+                                Text(currentPreset ?? "Custom timings")
+                            }
+                            .menuStyle(.borderlessButton)
+                            .fixedSize()
+                            .foregroundStyle(.secondary)
+                            .help("Timer presets")
                         }
-                    }
-                    .frame(maxWidth: 380)
-
-                    HStack {
-                        Text("Presets").foregroundStyle(.secondary)
-                        ForEach(app.settings.presets) { p in
-                            let on = p.work == app.settings.workMinutes && p.shortBreak == app.settings.shortBreakMinutes
-                                && p.longBreak == app.settings.longBreakMinutes && p.longEvery == app.settings.longBreakEvery
-                            Button(p.name) { app.apply(p) }
-                                .buttonStyle(.bordered)
-                                .tint(on ? app.sessionColor : nil)
+                        HStack(spacing: 8) {
+                            ForEach(app.settings.quickStartMinutes, id: \.self) { m in
+                                Button("\(Int(m)) min") { app.quickStart(m) }
+                                    .accessibilityLabel("Quick start \(Int(m)) minute focus")
+                            }
+                            Button { app.startOpenSession() } label: { Label("Uninterrupted", lucide: "infinity", size: 12) }
+                                .tint(app.openEnded ? app.sessionColor : nil)
+                                .help("A study session with no pomodoro and no countdown — it counts up until you press Finish")
                         }
-                    }
-                    HStack {
-                        Text("Quick start").foregroundStyle(.secondary)
-                        ForEach(app.settings.quickStartMinutes, id: \.self) { m in
-                            Button("\(Int(m))m") { app.quickStart(m) }.buttonStyle(.bordered)
-                                .accessibilityLabel("Quick start \(Int(m)) minute focus")
-                        }
-                        Button { app.startOpenSession() } label: { Label("Uninterrupted", lucide: "infinity") }
-                            .buttonStyle(.bordered)
-                            .tint(app.openEnded ? app.sessionColor : nil)
-                            .help("A study session with no pomodoro and no countdown — it counts up until you press Finish")
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .foregroundStyle(.secondary)
                     }
                 }
                 .padding(30)
                 .frame(maxWidth: .infinity)
             }
         }
-        .overlay(alignment: .topTrailing) { TodaySessionsPanel().padding(12) }
-        .overlay(alignment: .bottomTrailing) { DistractionButton().padding(14) }
-        .navigationTitle("Timer")
-        .toolbar {
+        .overlay(alignment: .topTrailing) { TodaySessionsPanel().padding(.top, 6).padding(.trailing, 28) }
+        .overlay(alignment: .bottomTrailing) {
+            // With the sidebar hidden, Settings sits in the window's bottom-right corner: stay clear of it.
+            DistractionButton().padding(14).padding(.trailing, sidebarMode == "hidden" ? 34 : 0)
+        }
+        .paneTitle("Timer")
+        .paneToolbar {
             Button { app.focusMode = true } label: { Label("Focus Mode", lucide: "eye-off", size: 16) }
                 .help("Distraction-free mode")
             Button { app.toggleFullScreenTimer() } label: { Label("Full Screen", lucide: "maximize-2", size: 16) }
@@ -2556,11 +3477,11 @@ struct FlowerSettings: View {
                 let (d, _) = flowerParts((app.settings.flowerDesign == "Random" ? "Cosmos" : app.settings.flowerDesign) + "|" + colorHex)
                 VStack {
                     FlowerView(progress: preview, design: d, color: Color(hex: colorHex)).frame(width: 90, height: 120)
-                    Text("Sidebar / corner").font(.caption).foregroundStyle(.secondary)
+                    Text("Sidebar / corner").font(.app(size: 11 * AppState.shared.settings.uiScale)).foregroundStyle(.secondary)
                 }
                 VStack {
                     FlowerView(progress: preview, design: d, color: Color(hex: colorHex), minimal: true).frame(width: 34, height: 50)
-                    Text("Icons-only").font(.caption).foregroundStyle(.secondary)
+                    Text("Icons-only").font(.app(size: 11 * AppState.shared.settings.uiScale)).foregroundStyle(.secondary)
                 }
                 VStack(alignment: .leading) {
                     Text("Preview growth")
@@ -2581,7 +3502,7 @@ struct FlowerSettings: View {
                 } else {
                     Image.lucide("shuffle", size: 18).frame(width: 30, height: 40)
                 }
-                Text(name).font(.caption2)
+                Text(name).font(.app(size: 10 * AppState.shared.settings.uiScale))
             }
             .padding(4)
             .background(RoundedRectangle(cornerRadius: 6).fill(selected ? Color.accentColor.opacity(0.2) : Color.clear))
@@ -2643,7 +3564,7 @@ struct DayMarkPicker: View {
             }
         } label: {
             Label(title, lucide: icon, size: 12)
-                .font(.system(size: 11 * app.settings.uiScale, weight: on ? .semibold : .regular))
+                .font(.app(size: 11 * app.settings.uiScale, weight: on ? .semibold : .regular))
                 .padding(.horizontal, 9).padding(.vertical, 4)
                 .foregroundStyle(on ? Color.white : Color.secondary)
                 .background(Capsule().fill(on ? color : Color.secondary.opacity(0.12)))
@@ -2678,28 +3599,24 @@ struct JournalView: View {
         let streak = app.journalStreak
         let todayDone = app.summary(app.today).journaled
         VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                Label(streak.current > 0 ? "\(streak.current)-day journal streak" : "No journal streak yet", lucide: "flame", size: 12)
-                    .contentTransition(.numericText())
-                    .foregroundStyle(streak.current > 0 ? Color.orange : Color.secondary)
-                Text(todayDone ? "Today's done · best \(streak.best)" : "Today's still open · best \(streak.best)")
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Toggle(isOn: $journalOnly) {
-                    Label("Entries only", lucide: "book-open-text", size: 12).foregroundStyle(.secondary)
-                }
-                .toggleStyle(.switch)
-                .controlSize(.mini)
-                .help("Only show days you wrote a journal entry")
-            }
-            .font(.system(size: 11 * app.settings.uiScale))
-            .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 2)
             if journalOnly { entriesList } else { gardenList }
         }
-        .navigationTitle("Garden")
-        .toolbar {
-            Button { app.page = .stats } label: { Label("Statistics", lucide: "chart-no-axes-column", size: 16) }
-                .help("See the whole garden in Statistics")
+        .paneTitle("Garden")
+        .paneToolbar {
+            HStack(spacing: 5) {
+                Image.lucide("flame", size: 12)
+                Text(streak.current > 0 ? "\(streak.current)-day streak" : "No streak yet")
+                    .contentTransition(.numericText())
+            }
+            .font(.app(size: 12 * app.settings.uiScale))
+            .foregroundStyle(streak.current > 0 ? Color.orange.opacity(0.85) : Color.secondary)
+            .help(todayDone ? "Journal streak · today's done · best \(streak.best)" : "Journal streak · today's still open · best \(streak.best)")
+            Toggle(isOn: $journalOnly) {
+                Text("Entries only").font(.app(size: 12 * app.settings.uiScale)).foregroundStyle(.secondary)
+            }
+            .toggleStyle(.switch)
+            .controlSize(.mini)
+            .help("Only show days you wrote a journal entry")
         }
     }
 
@@ -2757,7 +3674,7 @@ struct JournalView: View {
                         }
                     } header: {
                         Text(m.formatted(.dateTime.month(.wide).year()))
-                            .font(.system(size: 12 * app.settings.uiScale, weight: .semibold))
+                            .font(.app(size: 12 * app.settings.uiScale, weight: .semibold))
                             .foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.vertical, 4)
@@ -2783,13 +3700,13 @@ struct JournalEntryRow: View {
         let sum = app.summary(day)
         HStack(alignment: .top, spacing: 12) {
             VStack(spacing: 0) {
-                Text(day.formatted(.dateTime.day())).font(.system(size: 18 * app.settings.uiScale, weight: .semibold, design: .rounded))
-                Text(day.formatted(.dateTime.weekday(.abbreviated))).font(.system(size: 10 * app.settings.uiScale)).foregroundStyle(.secondary)
+                Text(day.formatted(.dateTime.day())).font(.app(size: 18 * app.settings.uiScale, weight: .semibold))
+                Text(day.formatted(.dateTime.weekday(.abbreviated))).font(.app(size: 10 * app.settings.uiScale)).foregroundStyle(.secondary)
             }
             .frame(width: 34 * app.settings.uiScale)
             VStack(alignment: .leading, spacing: 4) {
                 Text(app.data.dayNotes[dayKey(day)] ?? "")
-                    .font(.system(size: 13 * app.settings.uiScale))
+                    .font(.app(size: 13 * app.settings.uiScale))
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 HStack(spacing: 8) {
@@ -2800,7 +3717,7 @@ struct JournalEntryRow: View {
                     }
                     if sum.hours >= 1.0 / 60 { Text("\(fmtMinutes(sum.hours * 60)) worked") }
                 }
-                .font(.system(size: 10 * app.settings.uiScale)).foregroundStyle(.secondary)
+                .font(.app(size: 10 * app.settings.uiScale)).foregroundStyle(.secondary)
             }
             Button(action: open) { Image.lucide("circle-arrow-out-up-right") }
                 .buttonStyle(.plain).foregroundStyle(.secondary)
@@ -2845,7 +3762,7 @@ struct DayGardenCard: View {
         let away = distractions.reduce(0) { $0 + $1.minutes }
         let isToday = day == app.today
         let isYesterday = cal.date(byAdding: .day, value: -1, to: app.today) == day
-        let small = Font.system(size: 11 * app.settings.uiScale)
+        let small = Font.app(size: 11 * app.settings.uiScale)
         let key = dayKey(day)
 
         VStack(alignment: .leading, spacing: 12) {
@@ -2862,7 +3779,7 @@ struct DayGardenCard: View {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(alignment: .firstTextBaseline) {
                         Text(isToday ? "Today" : isYesterday ? "Yesterday" : day.formatted(.dateTime.weekday(.wide)))
-                            .font(.system(size: 17 * app.settings.uiScale, weight: .semibold))
+                            .font(.app(size: 17 * app.settings.uiScale, weight: .semibold))
                         Text(day.formatted(.dateTime.month(.wide).day().year())).foregroundStyle(.secondary)
                         if isToday && !cal.isDateInToday(day) {
                             // Past midnight, but the journal day hasn't rolled over yet.
@@ -2917,7 +3834,7 @@ struct DayGardenCard: View {
             // What got finished
             if !done.isEmpty {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Got done").font(.system(size: 12 * app.settings.uiScale, weight: .semibold))
+                    Text("Got done").font(.app(size: 12 * app.settings.uiScale, weight: .semibold))
                     ForEach(done) { t in
                         Label(t.title, lucide: "circle-check")
                             .foregroundStyle(.primary)
@@ -2931,7 +3848,7 @@ struct DayGardenCard: View {
             // A footnote, not a headline: what the coin said.
             if !flips.isEmpty {
                 Label(coinLine(flips), lucide: "coins", size: 11)
-                    .font(.system(size: 10 * app.settings.uiScale))
+                    .font(.app(size: 10 * app.settings.uiScale))
                     .foregroundStyle(.tertiary)
                     .help(flips.map { "\($0.date.formatted(date: .omitted, time: .shortened)) \(coinWord($0.result))" }.joined(separator: "\n"))
             }
@@ -2970,7 +3887,7 @@ struct DayNoteEditor: View {
     var body: some View {
         ZStack(alignment: .topLeading) {
             TextEditor(text: $text)
-                .font(.system(size: 13 * app.settings.uiScale))
+                .font(.app(size: 13 * app.settings.uiScale))
                 .scrollContentBackground(.hidden)
                 .padding(6)
                 .frame(minHeight: 70)
@@ -3017,7 +3934,7 @@ struct JournalSessionRow: View {
         let r = record
         let isFocus = r.kind == .work
         let task = app.data.tasks.first { $0.id == r.taskID }?.title
-        let small = Font.system(size: 11 * app.settings.uiScale)
+        let small = Font.app(size: 11 * app.settings.uiScale)
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 8) {
                 Circle().fill(app.color(for: r.kind)).frame(width: 7, height: 7)
@@ -3114,7 +4031,7 @@ struct DistractionSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Label("Log a distraction", lucide: "hand", size: 16).font(.system(size: 15 * app.settings.uiScale, weight: .semibold))
+            Label("Log a distraction", lucide: "hand", size: 16).font(.app(size: 15 * app.settings.uiScale, weight: .semibold))
             VStack(alignment: .leading, spacing: 6) {
                 Text("How long were you away?").foregroundStyle(.secondary)
                 HStack(spacing: 6) {
@@ -3136,7 +4053,7 @@ struct DistractionSheet: View {
                 .onSubmit(save)
             HStack {
                 if app.focusActive {
-                    Text("Logged against the current focus session").font(.system(size: 11 * app.settings.uiScale)).foregroundStyle(.secondary)
+                    Text("Logged against the current focus session").font(.app(size: 11 * app.settings.uiScale)).foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
@@ -3195,7 +4112,7 @@ struct TodaySessionsPanel: View {
                     .frame(maxHeight: 340)
                     Divider()
                     Text("Worked \(fmtMinutes(focus.reduce(0) { $0 + $1.minutes })) · \(focus.filter { $0.completed && !$0.isOpen }.count) pomodoros · click a session to add notes")
-                        .font(.system(size: 10.5 * app.settings.uiScale))
+                        .font(.app(size: 10.5 * app.settings.uiScale))
                         .foregroundStyle(.secondary)
                 }
             }
@@ -3287,11 +4204,11 @@ struct SessionNotesView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(title).font(.system(size: 13 * app.settings.uiScale, weight: .semibold))
+            Text(title).font(.app(size: 13 * app.settings.uiScale, weight: .semibold))
             if let task { Label(task, lucide: "list-checks").foregroundStyle(.secondary) }
             ZStack(alignment: .topLeading) {
                 TextEditor(text: $notes)
-                    .font(.system(size: 13 * app.settings.uiScale))
+                    .font(.app(size: 13 * app.settings.uiScale))
                     .scrollContentBackground(.hidden)
                     .padding(4)
                     .background(RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.08)))
@@ -3382,13 +4299,16 @@ struct NoteEditor: NSViewRepresentable {
         c.parent = self
         // While keystrokes are waiting to be saved, the text view is ahead of `text`, so don't overwrite it.
         if (tv.string != text && c.pending == nil) || switched || c.shownScale != scale {
-            if tv.string != text { tv.string = text }
+            if tv.string != text {
+                tv.string = text
+                c.undo.removeAllActions()   // its history described the old text
+            }
             c.shownScale = scale
             c.style(tv)
         }
         if switched {
             c.shownID = noteID
-            tv.undoManager?.removeAllActions()
+            c.undo.removeAllActions()
             tv.setSelectedRange(NSRange(location: (text as NSString).length, length: 0))
             tv.scrollToBeginningOfDocument(nil)
         }
@@ -3407,6 +4327,8 @@ struct NoteEditor: NSViewRepresentable {
         var focusToken = 0
         /// Typing is saved a moment after you pause, so each keystroke doesn't re-sort and redraw the note list.
         var pending: DispatchWorkItem?
+        /// The note's own undo history, apart from the window's, so ⌘Z here only ever touches this text.
+        let undo = UndoManager()
         private var save: (() -> Void)?
         private var observer: NSObjectProtocol?
 
@@ -3416,6 +4338,8 @@ struct NoteEditor: NSViewRepresentable {
             observer = NotificationCenter.default.addObserver(forName: .flushEdits, object: nil, queue: .main) { [weak self] _ in self?.flush() }
         }
         deinit { if let observer { NotificationCenter.default.removeObserver(observer) } }
+
+        func undoManager(for view: NSTextView) -> UndoManager? { undo }
 
         func textDidChange(_ n: Notification) {
             guard let tv = n.object as? NSTextView else { return }
@@ -3445,8 +4369,8 @@ struct NoteEditor: NSViewRepresentable {
             setTyping(tv)
         }
 
-        var bodyFont: NSFont { .systemFont(ofSize: 14 * parent.scale) }
-        var titleFont: NSFont { .systemFont(ofSize: 22 * parent.scale, weight: .semibold) }
+        var bodyFont: NSFont { AppFont.ns(15 * parent.scale) }
+        var titleFont: NSFont { AppFont.ns(24 * parent.scale, weight: .semibold) }
         var paragraph: NSParagraphStyle {
             let p = NSMutableParagraphStyle()
             p.lineSpacing = 3
@@ -3482,6 +4406,8 @@ struct NoteEditor: NSViewRepresentable {
 /// Notes, in the style of the Mac's Notes app: a list on the left, the note on the right. The first line is the title.
 struct NotesView: View {
     @EnvironmentObject var app: AppState
+    @Environment(\.inSidePane) private var inSidePane
+    @Environment(\.inlineControls) private var inlineControls
     @AppStorage("selectedNote") private var selectedRaw = ""
     @State private var search = ""
     @State private var focusToken = 0
@@ -3532,7 +4458,7 @@ struct NotesView: View {
                     }
                 }
                 Text("\(app.data.notes.count) note\(app.data.notes.count == 1 ? "" : "s")")
-                    .font(.system(size: 10 * app.settings.uiScale)).foregroundStyle(.tertiary)
+                    .font(.app(size: 10 * app.settings.uiScale)).foregroundStyle(.tertiary)
                     .padding(.vertical, 6)
             }
             .frame(minWidth: 190, idealWidth: 250, maxWidth: 360)
@@ -3541,7 +4467,7 @@ struct NotesView: View {
                 if let note = selectedNote {
                     VStack(spacing: 0) {
                         Text(note.modified.formatted(date: .long, time: .shortened))
-                            .font(.system(size: 11 * app.settings.uiScale))
+                            .font(.app(size: 11 * app.settings.uiScale))
                             .foregroundStyle(.tertiary)
                             .padding(.top, 10)
                         NoteEditor(text: bodyBinding(note.id), noteID: note.id, scale: app.settings.uiScale, focusToken: focusToken)
@@ -3558,8 +4484,10 @@ struct NotesView: View {
             .frame(minWidth: 320, maxWidth: .infinity, maxHeight: .infinity)
             .background(Color(nsColor: .textBackgroundColor))
         }
-        .navigationTitle("Notes")
-        .toolbar {
+        // The split view is AppKit's and doesn't make room for the page header by itself.
+        .padding(.top, inlineControls && !inSidePane ? 58 * app.settings.uiScale : 0)
+        .paneTitle("Notes")
+        .paneToolbar {
             Button { if let n = selectedNote { togglePin(n.id) } } label: {
                 Label(selectedNote?.pinned == true ? "Unpin" : "Pin", lucide: selectedNote?.pinned == true ? "pin-off" : "pin", size: 16)
             }
@@ -3574,7 +4502,7 @@ struct NotesView: View {
         .onAppear {
             if selectedNote == nil, let first = (pinned + rest).first { selectedRaw = first.id.uuidString }
         }
-        .onChange(of: app.newNoteTrigger) { newNote() }
+        .onChange(of: app.newNoteTrigger) { if !inSidePane { newNote() } }
         .onDisappear { removeEmpty(except: nil) }
     }
 
@@ -3590,7 +4518,7 @@ struct NotesView: View {
                     .foregroundStyle(.secondary)
                 Text(n.snippet).foregroundStyle(.tertiary).lineLimit(1)
             }
-            .font(.system(size: 11 * app.settings.uiScale))
+            .font(.app(size: 11 * app.settings.uiScale))
         }
         .padding(.vertical, 3)
         .tag(n.id)
@@ -3657,6 +4585,7 @@ struct NotesView: View {
 /// Title, then Tab to a time ("7:30 AM"), then Tab to a date ("tomorrow"). Enter adds from any field; Esc cancels.
 struct QuickEntry: View {
     @EnvironmentObject var app: AppState
+    @Environment(\.undoManager) private var undoManager
     var placeholder: String
     var baseDay: Date? = nil
     var autoFocus = false
@@ -3675,38 +4604,39 @@ struct QuickEntry: View {
     }
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 10) {
+            Image.lucide("plus", size: 14).foregroundStyle(.secondary)
             TextField(placeholder, text: $title)
                 .focused($focus, equals: .title)
                 .onSubmit(submit)
+            Divider().frame(height: 16)
             TextField("Time", text: $time)
                 .focused($focus, equals: .time)
-                .frame(width: 84 * app.settings.uiScale)
+                .frame(width: 64 * app.settings.uiScale)
                 .onSubmit(submit)
                 .help("e.g. 7:30 AM, 7pm, 19:30, noon")
+            Divider().frame(height: 16)
             TextField("Date", text: $day)
                 .focused($focus, equals: .day)
-                .frame(width: 110 * app.settings.uiScale)
+                .frame(width: 88 * app.settings.uiScale)
                 .onSubmit(submit)
                 .help("e.g. today, tomorrow, fri, next monday, in 3 days, 10/4, Oct 4")
-            Group {
-                let p = parsed
-                if !p.ok {
-                    Label("Can't read that", lucide: "triangle-alert").foregroundStyle(.orange)
-                } else if let d = p.date, !(time.isEmpty && day.isEmpty) || baseDay == nil {
-                    Text("→ " + fmtDue(d)).foregroundStyle(.secondary)
-                } else {
-                    Text(" ")
-                }
+            let p = parsed
+            if !p.ok {
+                Image.lucide("triangle-alert", size: 13).foregroundStyle(.orange).help("Can't read that date or time")
+            } else if let d = p.date, !(time.isEmpty && day.isEmpty) {
+                Text(fmtDue(d)).foregroundStyle(.secondary).lineLimit(1).fixedSize()
             }
-            .lineLimit(1)
-            .frame(width: 140 * app.settings.uiScale, alignment: .leading)
             if let onCancel {
-                Button(action: onCancel) { Image.lucide("circle-x") }
+                Button(action: onCancel) { Image.lucide("x", size: 13) }
                     .buttonStyle(.borderless).foregroundStyle(.secondary).accessibilityLabel("Close")
             }
         }
-        .textFieldStyle(.roundedBorder)
+        .textFieldStyle(.plain)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.primary.opacity(0.045)))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.08)))
         .onExitCommand { onCancel?() }
         .onAppear { if autoFocus { DispatchQueue.main.async { focus = .title } } }
         .onChange(of: focusTrigger) { focus = .title }
@@ -3716,16 +4646,19 @@ struct QuickEntry: View {
         let p = parsed
         guard p.ok else { NSSound.beep(); return }
         guard !title.trimmingCharacters(in: .whitespaces).isEmpty else { focus = .title; return }
+        undoManager?.removeAllActions()   // the fields are about to be cleared; ⌘Z then takes back the new task instead
         onSubmit(title, p.date)
         title = ""; time = ""; day = ""
         focus = .title
     }
 }
 
-/// Edits a task's title in place. Return or clicking away saves, Esc cancels, an empty title is ignored.
+/// Edits a task's (or one of its subtasks') title in place. Return or clicking away saves, Esc cancels,
+/// an empty title is ignored.
 struct RenameField: View {
     @EnvironmentObject var app: AppState
     let id: UUID
+    var subtask: UUID? = nil
     @Binding var active: Bool
     var font: Font? = nil
     @State private var text = ""
@@ -3737,7 +4670,8 @@ struct RenameField: View {
             .font(font)
             .focused($focused)
             .onAppear {
-                text = app.data.tasks.first { $0.id == id }?.title ?? ""
+                let task = app.data.tasks.first { $0.id == id }
+                text = subtask.flatMap { sid in task?.subtasks.first { $0.id == sid }?.title } ?? task?.title ?? ""
                 DispatchQueue.main.async { focused = true }
             }
             .onSubmit(commit)
@@ -3747,8 +4681,14 @@ struct RenameField: View {
 
     func commit() {
         let title = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !title.isEmpty, let i = app.data.tasks.firstIndex(where: { $0.id == id }), app.data.tasks[i].title != title {
-            app.data.tasks[i].title = title
+        if !title.isEmpty, let i = app.data.tasks.firstIndex(where: { $0.id == id }) {
+            if let sid = subtask {
+                if let j = app.data.tasks[i].subtasks.firstIndex(where: { $0.id == sid }), app.data.tasks[i].subtasks[j].title != title {
+                    app.data.tasks[i].subtasks[j].title = title
+                }
+            } else if app.data.tasks[i].title != title {
+                app.data.tasks[i].title = title
+            }
         }
         active = false
     }
@@ -3756,12 +4696,15 @@ struct RenameField: View {
 
 struct TaskRow: View {
     @EnvironmentObject var app: AppState
+    @ObservedObject private var gate = DragGate.shared
     let task: TaskItem
+    var showGroup = true
     var onEdit: () -> Void
     @State private var hover = false
     @State private var adding = false
     @State private var collapsed = false
     @State private var renaming = false
+    @State private var renamingSubtask: UUID?
 
     var body: some View {
         let t = task
@@ -3779,6 +4722,12 @@ struct TaskRow: View {
         }
         .padding(.vertical, 3)
         .onHover { h in hover = h }
+        .simultaneousGesture(TapGesture().onEnded { selectClick(t.id) })
+        .modifier(SystemDrag(enabled: !renaming && renamingSubtask == nil && !adding
+                                && (app.settings.dragModifier == "none" || gate.held),
+                             payload: { app.dragPayload(task: t.id) },
+                             preview: DragChip(title: app.selectedTasks.count > 1 && app.selectedTasks.contains(t.id) ? "\(app.selectedTasks.count) tasks" : t.title,
+                                              color: app.itemColor(t), scale: app.settings.uiScale)))
         .contextMenu {
             Button("Rename") { renaming = true }
             Button("Edit…", action: onEdit)
@@ -3786,15 +4735,19 @@ struct TaskRow: View {
             Button("Focus on This") { app.startTask(t.id) }
             Button(t.done ? "Mark Not Done" : "Mark Done") { app.toggleDone(t.id) }
             Menu("Priority") { ForEach(Priority.allCases) { p in Button(p.label) { app.binding(for: t.id).wrappedValue.priority = p } } }
-            Menu("Move to") {
-                Button("No Project") { app.binding(for: t.id).wrappedValue.project = nil }
-                ForEach(app.data.projects, id: \.self) { p in Button(p) { app.binding(for: t.id).wrappedValue.project = p } }
+            Menu("Move to Group") {
+                Button("No Group") { app.place([t.id], in: .all, toGroup: .some(nil), before: nil, shown: [], reorder: false) }
+                ForEach(app.data.groups) { g in
+                    Button(g.name) { app.place([t.id], in: .all, toGroup: g.id, before: nil, shown: [], reorder: false) }
+                }
             }
             Button("Add to Calendar App") { app.addToCalendar([t]) }.disabled(t.dueDate == nil)
             Divider()
             Button("Delete", role: .destructive) { app.deleteTask(t.id) }
         }
     }
+
+    func selectClick(_ id: UUID) { selectionClick(app, id) }
 
     func mainLine(_ t: TaskItem) -> some View {
         let overdue = !t.done && (t.dueDate.map { $0 < Date() } ?? false)
@@ -3821,7 +4774,12 @@ struct TaskRow: View {
                 }
                 HStack(spacing: 10) {
                     if t.isEvent { Label("Event", lucide: "calendar", size: 12).foregroundStyle(app.itemColor(t)) }
-                    else if let p = t.project { Label(p, lucide: "folder", size: 12) }
+                    else if showGroup, let g = app.group(t.group) {
+                        HStack(spacing: 4) {
+                            Circle().fill(Color(hex: g.color)).frame(width: 7, height: 7)
+                            Text(g.name)
+                        }
+                    }
                     if let d = t.dueDate {
                         Label(fmtDue(d), lucide: "calendar", size: 12).foregroundStyle(overdue ? Color.red : Color.secondary)
                     }
@@ -3836,7 +4794,7 @@ struct TaskRow: View {
                     }
                     ForEach(t.tags, id: \.self) { Text("#\($0)").foregroundStyle(Color.accentColor) }
                 }
-                .font(.system(size: 11 * app.settings.uiScale))
+                .font(.app(size: 11 * app.settings.uiScale))
                 .foregroundStyle(.secondary)
                 .labelStyle(.titleAndIcon)
             }
@@ -3849,7 +4807,7 @@ struct TaskRow: View {
                 .accessibilityLabel("Add subtask to \(t.title)")
             if t.isEvent {
                 Text(fmtDuration(app.minutes(t))).foregroundStyle(.secondary)
-            } else {
+            } else if t.completedPomodoros > 0 || t.plannedPomodoros > 1 {
                 Label("\(t.completedPomodoros)/\(t.plannedPomodoros)", lucide: "timer", size: 12)
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
@@ -3863,7 +4821,7 @@ struct TaskRow: View {
         }
         .contentShape(Rectangle())
         .onTapGesture(count: 2) { renaming = true }
-        .help("Double-click to rename · right-click for more")
+        .help("Double-click to rename · drag to move · right-click for more")
         .accessibilityAction(named: "Rename") { renaming = true }
         .accessibilityAction(named: "Edit") { onEdit() }
     }
@@ -3876,10 +4834,15 @@ struct TaskRow: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(s.done ? "Mark \(s.title) not done" : "Mark \(s.title) done")
-            Text(s.title).strikethrough(s.done).foregroundStyle(s.done ? .secondary : .primary)
+            if renamingSubtask == s.id {
+                RenameField(id: t.id, subtask: s.id,
+                            active: Binding(get: { renamingSubtask == s.id }, set: { if !$0 { renamingSubtask = nil } }))
+            } else {
+                Text(s.title).strikethrough(s.done).foregroundStyle(s.done ? .secondary : .primary)
+            }
             if let d = s.due {
                 Label(fmtDue(d), lucide: "clock", size: 12)
-                    .font(.system(size: 11 * app.settings.uiScale))
+                    .font(.app(size: 11 * app.settings.uiScale))
                     .foregroundStyle(!s.done && d < Date() ? Color.red : Color.secondary)
             }
             Spacer()
@@ -3890,88 +4853,612 @@ struct TaskRow: View {
                 .accessibilityLabel("Delete subtask \(s.title)")
         }
         .padding(.leading, 28)
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) { renamingSubtask = s.id }
+        .contextMenu {
+            Button("Rename Subtask") { renamingSubtask = s.id }
+            Button(s.done ? "Mark Not Done" : "Mark Done") { app.toggleSubtask(s.id, in: t.id) }
+            Divider()
+            Button("Delete Subtask", role: .destructive) { app.deleteSubtask(s.id, in: t.id) }
+        }
+        .accessibilityAction(named: "Rename") { renamingSubtask = s.id }
     }
+}
+
+/// A click on a task: with Shift or ⌘ it adds/removes it from the selection; a plain click clears the selection.
+func selectionClick(_ app: AppState, _ id: UUID) {
+    let f = NSEvent.modifierFlags
+    if f.contains(.shift) || f.contains(.command) { app.toggleSelect(id) }
+    else if !app.selectedTasks.isEmpty { app.selectedTasks = [] }
+}
+
+/// The slow, soft motion for opening and closing a bubble.
+extension Animation {
+    static let bubble = Animation.spring(response: 0.55, dampingFraction: 0.92)
 }
 
 struct TaskListView: View {
     @EnvironmentObject var app: AppState
+    @Environment(\.inSidePane) private var inSidePane
+    @Environment(\.openWindow) private var openWindow
     let filter: TaskFilter
     @State private var search = ""
     @State private var showDone = false
-    @State private var sort: TaskSort = .priority
+    @AppStorage("taskSort") private var sortRaw = TaskSort.manual.rawValue
     @State private var editing: TaskItem?
+    /// Where a dragged task would land, shown as a line between rows.
+    @State private var spot: DropSpot?
+    @State private var addingGroup = false
+    @State private var groupName = ""
+    @Namespace private var bubbles
 
-    var title: String {
-        switch filter {
-        case .today: "Today"
-        case .all: "All Tasks"
-        case .completed: "Completed"
-        case .project(let p): p
-        case .tag(let t): "#\(t)"
-        }
-    }
-
+    var sort: TaskSort { TaskSort(rawValue: sortRaw) ?? .manual }
+    var title: String { Page.tasks(filter).title(app) }
     var items: [TaskItem] { app.tasks(filter, search: search, showDone: showDone, sort: sort) }
+
+    /// All Tasks shows the bubbles; a search, or any other list, is one bubble.
+    var showsBubbles: Bool { filter == .all && search.isEmpty }
 
     var body: some View {
         let items = self.items
         VStack(spacing: 0) {
             if filter != .completed {
                 HStack(spacing: 8) {
-                    Image.lucide("circle-plus").foregroundStyle(Color.accentColor)
-                    QuickEntry(placeholder: "Add a task — e.g. “Essay #school @Work !2 ~3”, then Tab for time and date",
-                               autoFocus: app.newTaskFocus > 0, focusTrigger: app.newTaskFocus,
+                    QuickEntry(placeholder: inSidePane ? "Add a task" : "Add a task — e.g. “Essay #school @Group !2 ~3”, then Tab for time and date",
+                               autoFocus: !inSidePane && app.newTaskFocus > 0, focusTrigger: inSidePane ? 0 : app.newTaskFocus,
                                onSubmit: { title, due in app.addTask(title, due: due, context: filter) })
                 }
-                .padding(10)
-                .background(.quaternary.opacity(0.5))
+                .padding(.horizontal, inSidePane ? 12 : 28)
+                .padding(.top, inSidePane ? 10 : 2)
+                .padding(.bottom, 6)
             }
-            if filter == .today { todayHeader(items) }
-            if items.isEmpty {
-                ContentUnavailableView {
-                    Label(search.isEmpty ? "Nothing here" : "No matches", lucide: "list-checks", size: 32)
-                } description: {
-                    Text(search.isEmpty ? "Add a task above" : "Try a different search")
+            ScrollView {
+                Group {
+                    if showsBubbles { grid(items) } else { single(items) }
                 }
-            } else {
-                List {
-                    ForEach(items) { t in TaskRow(task: t) { editing = t } }
-                        .onDelete { idx in for i in idx { app.deleteTask(items[i].id) } }
-                }
+                .padding(.horizontal, inSidePane ? 12 : 28)
+                .padding(.vertical, 12)
+                .padding(.bottom, 40)
+                .animation(app.motion, value: items.map(\.id))
             }
+            .overlay(alignment: .bottom) { selectionBar }
         }
-        .navigationTitle(title)
-        .searchable(text: $search, prompt: "Search tasks, notes, tags")
-        .toolbar {
-            Picker("Sort", selection: $sort) { ForEach(TaskSort.allCases, id: \.self) { Text($0.rawValue) } }
-                .help("Sort order")
-            if filter != .completed { Toggle("Show done", isOn: $showDone) }
-            Menu {
-                Button("Add these tasks to the Calendar app") { app.addToCalendar(items) }
-                if filter == .completed {
-                    Button("Delete all completed…", role: .destructive) {
-                        if confirm("Delete all completed tasks?") { app.data.tasks.removeAll { $0.done } }
-                    }
-                }
-            } label: { Label("More", lucide: "circle-ellipsis", size: 16) }
+        .paneTitle(title)
+        .paneToolbar {
+            searchField
+            if inSidePane {
+                // A side view is narrow: everything in one menu, so nothing overlaps.
+                Menu {
+                    Picker("Sort", selection: $sortRaw) { ForEach(TaskSort.allCases, id: \.self) { Text($0.rawValue).tag($0.rawValue) } }
+                    if filter != .completed { Toggle("Show done", isOn: $showDone) }
+                    Divider()
+                    moreItems(items)
+                } label: { Label("Options", lucide: "circle-ellipsis", size: 14) }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("Sort, show done and more")
+            } else {
+                Picker("Sort", selection: $sortRaw) { ForEach(TaskSort.allCases, id: \.self) { Text($0.rawValue).tag($0.rawValue) } }
+                    .help("Sort order — dragging a task switches to your own order")
+                    .fixedSize()
+                if filter != .completed { Toggle("Show done", isOn: $showDone).fixedSize() }
+                Menu { moreItems(items) } label: { Label("More", lucide: "circle-ellipsis", size: 16) }
+                    .fixedSize()
+            }
         }
         .sheet(item: $editing) { t in TaskEditor(id: t.id).environmentObject(app) }
+        .onExitCommand { if !app.selectedTasks.isEmpty { app.selectedTasks = [] } }
     }
 
-    func todayHeader(_ items: [TaskItem]) -> some View {
-        let open = items.filter { !$0.done }
-        let planned = open.reduce(0) { $0 + max(0, $1.plannedPomodoros - $1.completedPomodoros) }
-        return HStack {
-            Label("\(app.pomodorosToday) done", lucide: "badge-check")
-            Label("\(planned) still planned", lucide: "list-ordered")
-            Label("goal \(app.settings.dailyGoal)", lucide: "target")
-            Spacer()
-            if app.pomodorosToday + planned > app.settings.dailyGoal {
-                Text("Over-planned by \(app.pomodorosToday + planned - app.settings.dailyGoal)").foregroundStyle(.orange)
+    var searchField: some View {
+        HStack(spacing: 4) {
+            Image.lucide("search", size: 12).foregroundStyle(.secondary)
+            TextField("Search", text: $search).textFieldStyle(.plain)
+            if !search.isEmpty {
+                Button { search = "" } label: { Image.lucide("circle-x", size: 12) }
+                    .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("Clear search")
             }
         }
-        .foregroundStyle(.secondary)
-        .padding(.horizontal, 14).padding(.vertical, 8)
+        .padding(.horizontal, 7).padding(.vertical, 3)
+        .frame(width: (inSidePane ? 120 : 170) * app.settings.uiScale)
+        .background(RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.12)))
+        .help("Search tasks, notes, tags")
+    }
+
+    @ViewBuilder func moreItems(_ items: [TaskItem]) -> some View {
+        if filter == .all { Button("New Group") { addingGroup = true } }
+        if case .group(let id) = filter {
+            Button("Open in New Window") { openWindow(id: "group", value: id) }
+        }
+        Button("Add these tasks to the Calendar app") { app.addToCalendar(items) }
+        if filter == .completed {
+            Button("Delete all completed…", role: .destructive) {
+                if confirm("Delete all completed tasks?") { app.undoable("Delete Completed") { app.data.tasks.removeAll { $0.done } } }
+            }
+        }
+    }
+
+    /// Shows how many tasks are picked, while some are.
+    @ViewBuilder var selectionBar: some View {
+        let n = app.selectedTasks.count
+        if n > 0 {
+            HStack(spacing: 10) {
+                Text("\(n) selected").fontWeight(.semibold)
+                Text("drag any of them to move all").foregroundStyle(.secondary)
+                Button("Clear") { app.selectedTasks = [] }.buttonStyle(.borderless)
+            }
+            .font(.app(size: 12 * app.settings.uiScale))
+            .padding(.horizontal, 14).padding(.vertical, 8)
+            .background(Capsule().fill(.regularMaterial))
+            .overlay(Capsule().strokeBorder(Color.accentColor.opacity(0.4)))
+            .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
+            .padding(.bottom, 12)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+    }
+
+    // MARK: Bubbles
+
+    /// Every bubble: "No group" first (it can't be renamed or moved), then your groups.
+    func bubbleList(_ items: [TaskItem]) -> [(key: String, group: TaskGroup?, tasks: [TaskItem])] {
+        let loose = items.filter { app.group($0.group) == nil }
+        return [("ungrouped", nil, loose)] + app.data.groups.map { g in (g.id.uuidString, g, items.filter { $0.group == g.id }) }
+    }
+
+    /// The bubbles as small tiles in a grid; the open one spans the full width above them.
+    func grid(_ items: [TaskItem]) -> some View {
+        let all = bubbleList(items)
+        let open = all.first { $0.key == app.expandedBubble }
+        let scale = app.settings.uiScale
+        return VStack(alignment: .leading, spacing: 12) {
+            if let open {
+                bubble(open, expanded: true)
+            }
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 260 * scale, maximum: 460 * scale), spacing: 16, alignment: .top)],
+                      alignment: .leading, spacing: 16) {
+                ForEach(all.filter { $0.key != open?.key }, id: \.key) { b in
+                    bubble(b, expanded: false)
+                }
+                newGroupTile
+            }
+        }
+    }
+
+    func bubble(_ b: (key: String, group: TaskGroup?, tasks: [TaskItem]), expanded: Bool) -> some View {
+        GroupBubble(key: b.key, group: b.group, tasks: b.tasks, expanded: expanded, spot: $spot,
+                    onEdit: { editing = $0 }, drop: drop,
+                    toggle: {
+                        withAnimation(app.settings.reduceMotion ? nil : .bubble) {
+                            app.expandedBubble = app.expandedBubble == b.key ? "" : b.key
+                        }
+                    })
+            .matchedGeometryEffect(id: b.key, in: bubbles)
+            .zIndex(expanded ? 1 : 0)
+    }
+
+    /// Any list other than All Tasks: one bubble holding its rows.
+    func single(_ items: [TaskItem]) -> some View {
+        VStack(spacing: 0) {
+            if items.isEmpty {
+                Text(search.isEmpty ? "Nothing here — add a task above, or drag one in" : "No matches")
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, minHeight: 80)
+            }
+            rows(items, container: "", group: nil)
+        }
+        .padding(6)
+        .background(BubbleShape(color: Color.secondary, highlighted: spot?.container == ""))
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .shadow(color: .black.opacity(0.06), radius: 6, y: 3)
+    }
+
+    /// Rows that take drops between them, plus a drop space under the last one.
+    func rows(_ list: [TaskItem], container: String, group: UUID??) -> some View {
+        TaskRows(list: list, container: container, spot: $spot, showGroup: !showsBubbles,
+                 onEdit: { editing = $0 }, perform: { ids, before in drop(ids, group, before, list) })
+    }
+
+    /// Something dropped into this list: into `group` (nil = leave as is), just before `before` among `list`.
+    func drop(_ ids: [UUID], _ group: UUID??, _ before: UUID?, _ list: [TaskItem]) {
+        if sort != .manual { sortRaw = TaskSort.manual.rawValue }   // a hand-placed order only shows in your order
+        app.place(ids, in: filter, toGroup: group, before: before, shown: list)
+    }
+
+    var newGroupTile: some View {
+        HStack(spacing: 8) {
+            if addingGroup {
+                Image.lucide("circle-plus").foregroundStyle(Color.accentColor)
+                TextField("Group name — Return to add", text: $groupName)
+                    .textFieldStyle(.plain)
+                    .onSubmit {
+                        app.addGroup(groupName)
+                        groupName = ""
+                        addingGroup = false
+                    }
+                    .onExitCommand { groupName = ""; addingGroup = false }
+            } else {
+                Button { addingGroup = true } label: { Label("New group", lucide: "plus") }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: 44)
+        .padding(.horizontal, 12)
+        .background(RoundedRectangle(cornerRadius: 16, style: .continuous)
+            .strokeBorder(Color.secondary.opacity(0.25), style: StrokeStyle(lineWidth: 1, dash: [5, 4])))
+        .onDrop(of: [.text], isTargeted: nil) { providers in   // a bubble dropped here moves to the end
+            loadDropped(providers) { strings in
+                for s in strings where s.hasPrefix("group:") {
+                    if let id = UUID(uuidString: String(s.dropFirst(6))) { app.moveGroup(id, before: nil) }
+                }
+            }
+            return true
+        }
+    }
+}
+
+/// Full task rows that take drops between them, plus a drop space under the last one.
+struct TaskRows: View {
+    @EnvironmentObject var app: AppState
+    let list: [TaskItem]
+    let container: String
+    @Binding var spot: DropSpot?
+    var showGroup = true
+    var onEdit: (TaskItem) -> Void
+    let perform: ([UUID], UUID?) -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ForEach(list) { t in
+                DropRow(id: t.id, container: container, spot: $spot, list: list, perform: perform) {
+                    TaskRow(task: t, showGroup: showGroup) { onEdit(t) }
+                }
+            }
+            Color.clear
+                .frame(height: list.isEmpty ? 30 : 12)
+                .overlay(alignment: .top) { if spot == DropSpot(container: container) { DropLine() } }
+                .contentShape(Rectangle())
+                .onDrop(of: [.text], delegate: TaskDrop(app: app, target: $spot, spot: { _ in DropSpot(container: container) },
+                                                         perform: { ids, _ in perform(ids, nil) }))
+        }
+    }
+}
+
+/// A bubble's look: a soft fill in its color, a lit top edge and a slightly darker bottom, like a gentle bevel.
+struct BubbleShape: View {
+    let color: Color
+    var highlighted = false
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        shape
+            .fill(Color(nsColor: .controlBackgroundColor))
+            .overlay(shape.fill(LinearGradient(colors: [color.opacity(0.13), color.opacity(0.05)], startPoint: .top, endPoint: .bottom)))
+            .overlay(shape.strokeBorder(LinearGradient(colors: [Color.white.opacity(0.55), color.opacity(0.18), color.opacity(0.3)],
+                                                       startPoint: .top, endPoint: .bottom), lineWidth: 1))
+            .overlay(highlighted ? shape.strokeBorder(color.opacity(0.85), lineWidth: 1.5) : nil)
+    }
+}
+
+/// The window's search field, or (in a side view) a small one of its own.
+struct TaskSearch: ViewModifier {
+    @Binding var search: String
+    let inline: Bool
+    func body(content: Content) -> some View {
+        if inline {
+            VStack(spacing: 0) {
+                HStack(spacing: 4) {
+                    Image.lucide("search", size: 12).foregroundStyle(.secondary)
+                    TextField("Search", text: $search).textFieldStyle(.plain)
+                }
+                .padding(.horizontal, 8).padding(.vertical, 4)
+                .background(RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.1)))
+                .padding(.horizontal, 10).padding(.top, 8)
+                content
+            }
+        } else {
+            content.searchable(text: $search, prompt: "Search tasks, notes, tags")
+        }
+    }
+}
+
+/// The insertion line where a dragged task will land.
+struct DropLine: View {
+    var body: some View {
+        HStack(spacing: 0) {
+            Circle().strokeBorder(Color.accentColor, lineWidth: 2).frame(width: 8, height: 8)
+            Rectangle().fill(Color.accentColor).frame(height: 2)
+        }
+        .offset(y: -4)
+        .allowsHitTesting(false)
+        .transition(.opacity)
+    }
+}
+
+/// A task row that takes drops: the top half drops before it, the bottom half after it.
+struct DropRow<Content: View>: View {
+    @EnvironmentObject var app: AppState
+    let id: UUID
+    let container: String
+    @Binding var spot: DropSpot?
+    let list: [TaskItem]
+    let perform: ([UUID], UUID?) -> Void
+    @ViewBuilder var content: Content
+    @State private var height: CGFloat = 40
+    @State private var hover = false
+
+    var body: some View {
+        content
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(app.selectedTasks.contains(id) ? Color.accentColor.opacity(0.18) : Color.primary.opacity(hover ? 0.045 : 0)))
+            .onHover { hover = $0 }
+            .background(GeometryReader { g in
+                Color.clear.onAppear { height = g.size.height }.onChange(of: g.size.height) { _, h in height = h }
+            })
+            .overlay(alignment: .top) { if spot == DropSpot(container: container, row: id) { DropLine() } }
+            .overlay(alignment: .bottom) { if spot == DropSpot(container: container, row: id, after: true) { DropLine().offset(y: 8) } }
+            .onDrop(of: [.text], delegate: TaskDrop(app: app, target: $spot,
+                                                     spot: { DropSpot(container: container, row: id, after: $0.location.y > height / 2) },
+                                                     perform: { ids, s in perform(ids, s.after ? next(after: id) : id) }))
+    }
+
+    func next(after id: UUID) -> UUID? {
+        guard let i = list.firstIndex(where: { $0.id == id }), i + 1 < list.count else { return nil }
+        return list[i + 1].id
+    }
+}
+
+/// Takes dropped tasks (from any list, the calendar, another window) and reports where they'd land while hovering.
+struct TaskDrop: DropDelegate {
+    let app: AppState
+    @Binding var target: DropSpot?
+    let spot: (DropInfo) -> DropSpot
+    let perform: ([UUID], DropSpot) -> Void
+
+    var foreign: Bool { app.dragKind == .page || app.dragKind == .group }
+    func validateDrop(info: DropInfo) -> Bool { !foreign && info.hasItemsConforming(to: [.text]) }
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        guard !foreign else { return DropProposal(operation: .forbidden) }
+        let s = spot(info)
+        if target != s { withAnimation(.easeOut(duration: 0.12)) { target = s } }
+        return DropProposal(operation: .move)
+    }
+    func dropExited(info: DropInfo) {
+        let s = spot(info)
+        if target?.container == s.container && target?.row == s.row { withAnimation(.easeOut(duration: 0.12)) { target = nil } }
+    }
+    func performDrop(info: DropInfo) -> Bool {
+        let s = spot(info)
+        target = nil
+        loadDropped(info.itemProviders(for: [.text])) { strings in
+            let ids = droppedIDs(strings)
+            if !ids.isEmpty { perform(ids, s) }
+        }
+        return true
+    }
+}
+
+/// A bubble on All Tasks. Small, it's a tile with a condensed list; double-click it to open it full width
+/// (one at a time), double-click its top again to close it. Drag tasks in and out, drag the top to reorder bubbles,
+/// right-click the top for name, color and more. `group` nil is the "No group" bubble.
+struct GroupBubble: View {
+    @EnvironmentObject var app: AppState
+    @Environment(\.openWindow) private var openWindow
+    @ObservedObject private var gate = DragGate.shared
+    let key: String
+    let group: TaskGroup?
+    let tasks: [TaskItem]
+    let expanded: Bool
+    @Binding var spot: DropSpot?
+    var onEdit: (TaskItem) -> Void
+    let drop: ([UUID], UUID??, UUID?, [TaskItem]) -> Void
+    let toggle: () -> Void
+    @State private var renaming = false
+    @State private var name = ""
+    @State private var headerHover = false
+    @FocusState private var nameFocused: Bool
+
+    var color: Color { group.map { Color(hex: $0.color) } ?? Color.secondary }
+    var title: String { group?.name ?? "No group" }
+    var container: String { key }
+    var open: Int { tasks.filter { !$0.done }.count }
+    static let tileRows = 6
+
+    var body: some View {
+        let scale = app.settings.uiScale
+        VStack(alignment: .leading, spacing: 0) {
+            header(scale)
+            if expanded {
+                TaskRows(list: tasks, container: container, spot: $spot, showGroup: false, onEdit: onEdit,
+                         perform: { ids, before in drop(ids, .some(group?.id), before, tasks) })
+                    .padding(.horizontal, 6)
+                    .padding(.bottom, 6)
+                    .transition(.opacity)
+            } else {
+                compactList(scale)
+                    .transition(.opacity)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .background(BubbleShape(color: color, highlighted: spot?.container == container))
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .shadow(color: .black.opacity(expanded ? 0.1 : 0.06), radius: expanded ? 10 : 5, y: expanded ? 4 : 2)
+        .overlay(alignment: .leading) {
+            if spot == DropSpot(container: "groups", row: group?.id) && group != nil {
+                Capsule().fill(Color.accentColor).frame(width: 3).padding(.vertical, 6).offset(x: -7)
+            }
+        }
+    }
+
+    /// The small tile's list: one line per task, the first few only.
+    func compactList(_ scale: Double) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(tasks.prefix(Self.tileRows)) { t in
+                CompactTaskLine(task: t)
+            }
+            if tasks.count > Self.tileRows {
+                Text("+\(tasks.count - Self.tileRows) more").font(.app(size: 11 * scale)).foregroundStyle(.secondary)
+                    .padding(.leading, 2)
+            }
+            if tasks.isEmpty {
+                Text("Drag tasks here").font(.app(size: 11 * scale)).foregroundStyle(.tertiary)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2, perform: toggle)
+        // The whole small tile takes drops: tasks join the group at the end.
+        .onDrop(of: [.text], delegate: TaskDrop(app: app, target: $spot, spot: { _ in DropSpot(container: container) },
+                                                 perform: { ids, _ in drop(ids, .some(group?.id), nil, tasks) }))
+    }
+
+    func header(_ scale: Double) -> some View {
+        HStack(spacing: 8) {
+            Circle().fill(color).frame(width: 9 * scale, height: 9 * scale)
+                .shadow(color: color.opacity(0.5), radius: 2)
+            if renaming {
+                TextField("Group name", text: $name)
+                    .textFieldStyle(.plain)
+                    .font(.app(size: 13 * scale, weight: .semibold))
+                    .focused($nameFocused)
+                    .onSubmit(commitName)
+                    .onExitCommand { renaming = false }
+                    .onChange(of: nameFocused) { _, f in if !f && renaming { commitName() } }
+            } else {
+                Text(title).font(.app(size: 13 * scale, weight: .semibold))
+                    .foregroundStyle(group == nil ? .secondary : .primary)
+                    .lineLimit(1)
+            }
+            Text("\(open)")
+                .font(.app(size: 11 * scale, weight: .medium)).monospacedDigit()
+                .foregroundStyle(color)
+                .padding(.horizontal, 7).padding(.vertical, 1)
+                .background(Capsule().fill(color.opacity(0.14)))
+                .contentTransition(.numericText())
+            Spacer(minLength: 4)
+            Button(action: toggle) {
+                Image.lucide(expanded ? "chevron-down" : "maximize-2", size: 12)
+            }
+            .buttonStyle(.borderless)
+            .foregroundStyle(.secondary)
+            .opacity(headerHover || expanded ? 1 : 0)
+            .help(expanded ? "Make small again (or double-click the top)" : "Open (or double-click)")
+            .accessibilityLabel(expanded ? "Close \(title)" : "Open \(title)")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .contentShape(Rectangle())
+        .onHover { headerHover = $0 }
+        .onTapGesture(count: 2, perform: toggle)
+        .modifier(SystemDrag(enabled: group != nil && !renaming && (app.settings.dragModifier == "none" || gate.held),
+                             payload: { app.dragPayload(group: group?.id ?? UUID()) },
+                             preview: DragChip(title: title, color: color, scale: scale)))
+        .onDrop(of: [.text], delegate: HeaderDrop(app: app, group: group, container: container, spot: $spot, dropTasks: { ids in
+            drop(ids, .some(group?.id), nil, tasks)
+        }))
+        .contextMenu {
+            Button(expanded ? "Make Small" : "Open", action: toggle)
+            if let group {
+                Button("Rename") { name = group.name; renaming = true; DispatchQueue.main.async { nameFocused = true } }
+                Menu("Color") {
+                    ForEach(TaskGroup.palette, id: \.hex) { c in
+                        Button(c.name) { app.updateGroup(group.id) { $0.color = c.hex } }
+                    }
+                }
+                Divider()
+                Button("Open in New Window") { openWindow(id: "group", value: group.id) }
+                Button("Open Side by Side") { app.openSide(.tasks(.group(group.id))) }
+                Divider()
+                Button("Delete Group", role: .destructive) { app.deleteGroup(group.id) }
+            }
+        }
+        .accessibilityAction(named: expanded ? "Make Small" : "Open", toggle)
+    }
+
+    func commitName() {
+        let n = name.trimmingCharacters(in: .whitespaces)
+        if let group, !n.isEmpty { app.updateGroup(group.id) { $0.name = n } }
+        renaming = false
+    }
+}
+
+/// One task in a small bubble: checkbox and title on a single line. Drag it anywhere; shift-click to select several.
+struct CompactTaskLine: View {
+    @EnvironmentObject var app: AppState
+    @ObservedObject private var gate = DragGate.shared
+    let task: TaskItem
+
+    var body: some View {
+        let t = task
+        let scale = app.settings.uiScale
+        let selected = app.selectedTasks.contains(t.id)
+        HStack(spacing: 6) {
+            Button { app.toggleDone(t.id) } label: {
+                Image.lucide(t.done ? "circle-check" : "circle", size: 13)
+                    .foregroundStyle(t.done ? Color.green : (t.priority == .none ? Color.secondary : t.priority.color))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(t.done ? "Mark \(t.title) not done" : "Mark \(t.title) done")
+            Text(t.title)
+                .font(.app(size: 12 * scale))
+                .strikethrough(t.done)
+                .foregroundStyle(t.done ? .secondary : .primary)
+                .lineLimit(1)
+            Spacer(minLength: 0)
+            if let d = t.dueDate, !t.done, d < Date() { Circle().fill(Color.red).frame(width: 5, height: 5) }
+        }
+        .padding(.horizontal, 4).padding(.vertical, 2)
+        .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Color.accentColor.opacity(selected ? 0.2 : 0)))
+        .contentShape(Rectangle())
+        .simultaneousGesture(TapGesture().onEnded { selectionClick(app, t.id) })
+        .modifier(SystemDrag(enabled: app.settings.dragModifier == "none" || gate.held,
+                             payload: { app.dragPayload(task: t.id) },
+                             preview: DragChip(title: app.selectedTasks.count > 1 && selected ? "\(app.selectedTasks.count) tasks" : t.title,
+                                               color: app.itemColor(t), scale: scale)))
+        .contextMenu {
+            Button(t.done ? "Mark Not Done" : "Mark Done") { app.toggleDone(t.id) }
+            Button("Focus on This") { app.startTask(t.id) }.disabled(t.done || t.isEvent)
+            Divider()
+            Button("Delete", role: .destructive) { app.deleteTask(t.id) }
+        }
+    }
+}
+
+/// The top of a bubble: tasks dropped here join the group (at the end); a dragged bubble lands just before it.
+struct HeaderDrop: DropDelegate {
+    let app: AppState
+    let group: TaskGroup?
+    let container: String
+    @Binding var spot: DropSpot?
+    let dropTasks: ([UUID]) -> Void
+
+    var mySpot: DropSpot {
+        app.dragKind == .group ? DropSpot(container: "groups", row: group?.id) : DropSpot(container: container)
+    }
+    func validateDrop(info: DropInfo) -> Bool {
+        app.dragKind != .page && !(app.dragKind == .group && group == nil) && info.hasItemsConforming(to: [.text])
+    }
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        let s = mySpot
+        if spot != s { withAnimation(.easeOut(duration: 0.12)) { spot = s } }
+        return DropProposal(operation: .move)
+    }
+    func dropExited(info: DropInfo) { if spot == mySpot { withAnimation(.easeOut(duration: 0.12)) { spot = nil } } }
+    func performDrop(info: DropInfo) -> Bool {
+        spot = nil
+        let target = group?.id
+        loadDropped(info.itemProviders(for: [.text])) { strings in
+            for s in strings where s.hasPrefix("group:") {
+                if let id = UUID(uuidString: String(s.dropFirst(6))), let target { app.moveGroup(id, before: target) }
+            }
+            let ids = droppedIDs(strings)
+            if !ids.isEmpty { dropTasks(ids) }
+        }
+        return true
     }
 }
 
@@ -3997,17 +5484,17 @@ struct CardFace: View {
 
     var body: some View {
         let t = task
-        let small = Font.system(size: 11 * scale)
+        let small = Font.app(size: 11 * scale)
         HStack(alignment: .top, spacing: 6) {
             RoundedRectangle(cornerRadius: 2).fill(color).frame(width: 3)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 4) {
                     if t.isEvent && !compact { Image.lucide("calendar", size: 11).foregroundStyle(color) }
                     if let titleField {
-                        titleField.font(compact ? small : .system(size: 13 * scale))
+                        titleField.font(compact ? small : .app(size: 13 * scale))
                     } else {
                         Text(t.title)
-                            .font(compact ? small : .system(size: 13 * scale))
+                            .font(compact ? small : .app(size: 13 * scale))
                             .lineLimit(compact ? 1 : 3)
                             .strikethrough(t.done)
                             .foregroundStyle(t.done ? .secondary : .primary)
@@ -4068,7 +5555,7 @@ struct TaskCard: View {
             .popover(isPresented: $quickEdit, arrowEdge: .trailing) {
                 QuickEditPopover(id: t.id, onFullEdit: onEdit).environmentObject(app)
             }
-            .modifier(SystemDrag(enabled: systemDrag, id: t.id.uuidString,
+            .modifier(SystemDrag(enabled: systemDrag && !renaming, payload: { app.dragPayload(task: t.id) },
                                  preview: CardFace(task: t, color: color, minutes: app.minutes(t), eventOpacity: max(0.5, app.settings.eventOpacity),
                                                    scale: app.settings.uiScale).frame(width: 190)))
             .contextMenu {
@@ -4078,7 +5565,7 @@ struct TaskCard: View {
                 Button(t.done ? "Mark Not Done" : "Mark Done") { app.toggleDone(t.id) }
                 Button(t.isEvent ? "Make Focus Task" : "Make Event") { app.binding(for: t.id).wrappedValue.isEvent.toggle() }
                 if !t.isEvent { Button("Focus on This") { app.startTask(t.id) } }
-                Button("Remove Date") { app.move(t.id, to: nil) }.disabled(t.dueDate == nil)
+                Button("Remove Date") { app.undoable("Remove Date") { app.move(t.id, to: nil) } }.disabled(t.dueDate == nil)
                 Divider()
                 Button("Delete", role: .destructive) { app.deleteTask(t.id) }
             }
@@ -4092,15 +5579,37 @@ struct TaskCard: View {
 
 struct SystemDrag<Preview: View>: ViewModifier {
     let enabled: Bool
-    let id: String
+    let payload: () -> String       // asked when the drag starts
     let preview: Preview
     func body(content: Content) -> some View {
-        if enabled { content.draggable(id) { preview } } else { content }
+        if enabled {
+            content.onDrag { NSItemProvider(object: payload() as NSString) } preview: { preview }
+        } else {
+            content
+        }
+    }
+}
+
+/// What you see under the pointer while dragging a task.
+struct DragChip: View {
+    let title: String
+    let color: Color
+    let scale: Double
+    var body: some View {
+        HStack(spacing: 7) {
+            Circle().fill(color).frame(width: 8 * scale, height: 8 * scale)
+            Text(title).font(.app(size: 13 * scale, weight: .medium)).lineLimit(1)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 7)
+        .frame(maxWidth: 280 * scale)
+        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color(nsColor: .windowBackgroundColor)))
+        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(color.opacity(0.5)))
     }
 }
 
 /// Lets the timeline show where an incoming drag (e.g. from “No date”) will land, before it's dropped.
 struct TimelineDrop: DropDelegate {
+    var app = AppState.shared
     var hover: (CGFloat?) -> Void
     var perform: (UUID, CGFloat) -> Void
     func dropUpdated(info: DropInfo) -> DropProposal? { hover(info.location.y); return DropProposal(operation: .move) }
@@ -4110,7 +5619,10 @@ struct TimelineDrop: DropDelegate {
         hover(nil)
         for p in info.itemProviders(for: [.text]) {
             _ = p.loadObject(ofClass: NSString.self) { obj, _ in
-                if let s = obj as? String, let id = UUID(uuidString: s) { DispatchQueue.main.async { perform(id, y) } }
+                if let s = obj as? String {
+                    let ids = droppedIDs([s])
+                    DispatchQueue.main.async { app.undoable("Move Task") { for id in ids { perform(id, y) } } }
+                }
             }
         }
         return true
@@ -4205,7 +5717,7 @@ struct QuickEditPopover: View {
         VStack(alignment: .leading, spacing: 10) {
             TextField("Title", text: t.title)
                 .textFieldStyle(.roundedBorder)
-                .font(.system(size: 14 * app.settings.uiScale, weight: .semibold))
+                .font(.app(size: 14 * app.settings.uiScale, weight: .semibold))
             Picker("Type", selection: t.isEvent) {
                 Label("Focus task", lucide: "timer").tag(false)
                 Label("Event", lucide: "calendar").tag(true)
@@ -4249,7 +5761,10 @@ struct KindPicker: View {
 }
 
 /// Handles a drop of task IDs (dragged cards).
-func droppedIDs(_ items: [String]) -> [UUID] { items.compactMap { UUID(uuidString: $0) } }
+/// Task ids in dropped text (one per line when several selected tasks are dragged together).
+func droppedIDs(_ items: [String]) -> [UUID] {
+    items.flatMap { $0.split(whereSeparator: \.isNewline) }.compactMap { UUID(uuidString: String($0)) }
+}
 
 struct CalendarView: View {
     @EnvironmentObject var app: AppState
@@ -4278,8 +5793,8 @@ struct CalendarView: View {
                                    baseDay: cal.startOfDay(for: Date()),
                                    onSubmit: { title, due in app.addTask(title, due: due, context: .all, isEvent: newIsEvent) })
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.bottom, 8)
+                    .padding(.horizontal, 28)
+                    .padding(.bottom, 10)
                     Divider()
                     HStack(alignment: .top, spacing: 0) {
                         if mode == "Week" { week } else { month }
@@ -4289,7 +5804,7 @@ struct CalendarView: View {
                 }
             }
         }
-        .navigationTitle("Calendar")
+        .paneTitle("Calendar")
         .sheet(item: $editing) { t in TaskEditor(id: t.id).environmentObject(app) }
     }
 
@@ -4298,15 +5813,14 @@ struct CalendarView: View {
             Button { step(-1) } label: { Image.lucide("chevron-left") }.accessibilityLabel("Previous \(mode.lowercased())")
             Button("Today") { anchor = cal.startOfDay(for: Date()) }
             Button { step(1) } label: { Image.lucide("chevron-right") }.accessibilityLabel("Next \(mode.lowercased())")
-            Text(rangeTitle).font(.system(size: 17 * app.settings.uiScale, weight: .semibold))
+            Text(rangeTitle).font(.app(size: 17 * app.settings.uiScale, weight: .semibold))
             Spacer()
-            Text("Drag tasks between days · click a date to open it").foregroundStyle(.secondary)
-                .font(.system(size: 11 * app.settings.uiScale))
             Toggle("Show done", isOn: $showDone)
             Picker("View", selection: $mode) { Text("Week").tag("Week"); Text("Month").tag("Month") }
                 .pickerStyle(.segmented).labelsHidden().frame(width: 140)
         }
-        .padding(10)
+        .padding(.horizontal, 28)
+        .padding(.vertical, 6)
     }
 
     var rangeTitle: String {
@@ -4341,7 +5855,7 @@ struct CalendarView: View {
             HStack(spacing: 0) {
                 ForEach(0..<7, id: \.self) { i in
                     Text(days[i].formatted(.dateTime.weekday(.abbreviated)))
-                        .font(.system(size: 11 * app.settings.uiScale)).foregroundStyle(.secondary)
+                        .font(.app(size: 11 * app.settings.uiScale)).foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity)
                 }
             }
@@ -4375,23 +5889,17 @@ struct DayColumn: View {
         let cal = Calendar.current
         let tasks = app.tasks(on: day).filter { showDone || !$0.done }
         let isToday = cal.isDateInToday(day)
-        let planned = tasks.filter { !$0.done }.reduce(0) { $0 + max(0, $1.plannedPomodoros - $1.completedPomodoros) }
         let scale = app.settings.uiScale
         VStack(spacing: 6) {
             Button(action: onOpen) {
                 VStack(spacing: 2) {
                     Text(day.formatted(.dateTime.weekday(.abbreviated)))
-                        .font(.system(size: 11 * scale)).foregroundStyle(.secondary)
+                        .font(.app(size: 11 * scale)).foregroundStyle(.secondary)
                     Text(day.formatted(.dateTime.day()))
-                        .font(.system(size: 18 * scale, weight: isToday ? .semibold : .regular))
+                        .font(.app(size: 18 * scale, weight: isToday ? .semibold : .regular))
                         .foregroundStyle(isToday ? Color.white : Color.primary)
                         .frame(width: 32 * scale, height: 32 * scale)
                         .background(Circle().fill(isToday ? Color.accentColor : Color.clear))
-                    Group {
-                        if planned > 0 { Label("\(planned)", lucide: "timer", size: 11) } else { Text(" ") }
-                    }
-                        .font(.system(size: 11 * scale))
-                        .foregroundStyle(planned > app.settings.dailyGoal ? Color.orange : Color.secondary)
                 }
                 .frame(maxWidth: .infinity)
                 .contentShape(Rectangle())
@@ -4411,7 +5919,7 @@ struct DayColumn: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(targeted ? Color.accentColor.opacity(0.14) : (cal.isDateInWeekend(day) ? Color.secondary.opacity(0.05) : Color.clear))
         .dropDestination(for: String.self) { items, _ in
-            for id in droppedIDs(items) { app.move(id, toDay: day) }
+            app.undoable("Move Task") { for id in droppedIDs(items) { app.move(id, toDay: day) } }
             return true
         } isTargeted: { targeted = $0 }
     }
@@ -4433,7 +5941,7 @@ struct MonthCell: View {
         VStack(alignment: .leading, spacing: 3) {
             Button(action: onOpen) {
                 Text(day.formatted(.dateTime.day()))
-                    .font(.system(size: 12 * scale, weight: isToday ? .semibold : .regular))
+                    .font(.app(size: 12 * scale, weight: isToday ? .semibold : .regular))
                     .foregroundStyle(isToday ? Color.white : (inMonth ? Color.primary : Color.secondary))
                     .frame(minWidth: 22 * scale, minHeight: 22 * scale)
                     .background(Circle().fill(isToday ? Color.accentColor : Color.clear))
@@ -4444,7 +5952,7 @@ struct MonthCell: View {
             ForEach(tasks.prefix(3)) { t in TaskCard(task: t, compact: true, onEdit: { onEdit(t) }) }
             if tasks.count > 3 {
                 Button("+\(tasks.count - 3) more", action: onOpen)
-                    .buttonStyle(.plain).font(.system(size: 11 * scale)).foregroundStyle(.secondary)
+                    .buttonStyle(.plain).font(.app(size: 11 * scale)).foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)
         }
@@ -4453,7 +5961,7 @@ struct MonthCell: View {
         .background(targeted ? Color.accentColor.opacity(0.14) : (inMonth ? Color.clear : Color.secondary.opacity(0.05)))
         .contentShape(Rectangle())
         .dropDestination(for: String.self) { items, _ in
-            for id in droppedIDs(items) { app.move(id, toDay: day) }
+            app.undoable("Move Task") { for id in droppedIDs(items) { app.move(id, toDay: day) } }
             return true
         } isTargeted: { targeted = $0 }
     }
@@ -4468,9 +5976,9 @@ struct UnscheduledColumn: View {
     var body: some View {
         let tasks = app.data.tasks.filter { $0.dueDate == nil && !$0.done }.sorted { $0.priority.rawValue > $1.priority.rawValue }
         VStack(alignment: .leading, spacing: 8) {
-            Text("No date").font(.system(size: 14 * app.settings.uiScale, weight: .semibold))
+            Text("No date").font(.app(size: 14 * app.settings.uiScale, weight: .semibold))
             Text("Drag onto a day or time to schedule. Drop here to clear a date.")
-                .font(.system(size: 11 * app.settings.uiScale)).foregroundStyle(.secondary)
+                .font(.app(size: 11 * app.settings.uiScale)).foregroundStyle(.secondary)
             TextField("Add undated task…", text: $text)
                 .textFieldStyle(.roundedBorder)
                 .onSubmit { app.addTask(text, context: .all); text = "" }
@@ -4485,7 +5993,7 @@ struct UnscheduledColumn: View {
         .frame(maxHeight: .infinity, alignment: .top)
         .background(targeted ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.04))
         .dropDestination(for: String.self) { items, _ in
-            for id in droppedIDs(items) { app.move(id, to: nil) }
+            app.undoable("Remove Date") { for id in droppedIDs(items) { app.move(id, to: nil) } }
             return true
         } isTargeted: { targeted = $0 }
     }
@@ -4501,7 +6009,6 @@ struct DayView: View {
     var onEdit: (TaskItem) -> Void
     @State private var targeted = false
     @State private var newIsEvent = false
-    @AppStorage("dayViewMode") private var mode = "Timeline"
     @State private var resizing: (id: UUID, delta: CGFloat)?
     @State private var moving: (id: UUID, dy: CGFloat, offTimeline: Bool)?
     @State private var dropHoverY: CGFloat?
@@ -4522,9 +6029,6 @@ struct DayView: View {
 
     var body: some View {
         let items = app.tasks(on: day)
-        let open = items.filter { !$0.done && !$0.isEvent }
-        let planned = open.reduce(0) { $0 + max(0, $1.plannedPomodoros - $1.completedPomodoros) }
-        let events = items.filter(\.isEvent).count
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Button(action: onBack) { Label("Calendar", lucide: "chevron-left") }
@@ -4536,12 +6040,8 @@ struct DayView: View {
                 Button { day = cal.date(byAdding: .day, value: 1, to: day)! } label: { Image.lucide("chevron-right") }
                     .accessibilityLabel("Next day")
                 Text(day.formatted(.dateTime.weekday(.wide).month(.wide).day()))
-                    .font(.system(size: 17 * app.settings.uiScale, weight: .semibold))
+                    .font(.app(size: 17 * app.settings.uiScale, weight: .semibold))
                 Spacer()
-                Text("\(events) event\(events == 1 ? "" : "s") · \(planned) of \(app.settings.dailyGoal) pomodoros planned")
-                    .foregroundStyle(planned > app.settings.dailyGoal ? Color.orange : Color.secondary)
-                Picker("View", selection: $mode) { Text("Timeline").tag("Timeline"); Text("List").tag("List") }
-                    .pickerStyle(.segmented).labelsHidden().frame(width: 150)
             }
             .padding(10)
             HStack(spacing: 8) {
@@ -4554,7 +6054,7 @@ struct DayView: View {
             .padding(.bottom, 8)
             Divider()
             HStack(spacing: 0) {
-                if mode == "List" { agenda(items) } else { timeline(items) }
+                timeline(items)
                 Divider()
                 UnscheduledColumn(onEdit: onEdit).frame(width: 190 * app.settings.uiScale)
             }
@@ -4646,7 +6146,7 @@ struct DayView: View {
 
     func chip(_ text: String) -> some View {
         Text(text)
-            .font(.system(size: 11 * app.settings.uiScale, weight: .semibold))
+            .font(.app(size: 11 * app.settings.uiScale, weight: .semibold))
             .monospacedDigit()
             .lineLimit(1)
             .fixedSize()
@@ -4659,11 +6159,13 @@ struct DayView: View {
         DragGesture(minimumDistance: 3, coordinateSpace: .named("timeline"))
             .onChanged { v in moving = (b.id, v.translation.height, v.location.x > timelineWidth - 2) }
             .onEnded { v in
-                if v.location.x > timelineWidth - 2 {
-                    app.move(b.id, to: nil)
-                } else {
-                    let s = movedStart(b, dy: v.translation.height)
-                    app.move(b.id, to: cal.date(bySettingHour: s / 60, minute: s % 60, second: 0, of: day))
+                app.undoable("Move Task") {
+                    if v.location.x > timelineWidth - 2 {
+                        app.move(b.id, to: nil)
+                    } else {
+                        let s = movedStart(b, dy: v.translation.height)
+                        app.move(b.id, to: cal.date(bySettingHour: s / 60, minute: s % 60, second: 0, of: day))
+                    }
                 }
                 moving = nil
             }
@@ -4728,7 +6230,7 @@ struct DayView: View {
                             ForEach(0..<24, id: \.self) { h in
                                 HStack(alignment: .top, spacing: 6) {
                                     Text(cal.date(bySettingHour: h, minute: 0, second: 0, of: day)!.formatted(.dateTime.hour()))
-                                        .font(.system(size: 10 * app.settings.uiScale))
+                                        .font(.app(size: 10 * app.settings.uiScale))
                                         .foregroundStyle(.secondary)
                                         .frame(width: gutter - 8, alignment: .trailing)
                                         .offset(y: -6)
@@ -4803,109 +6305,6 @@ struct DayView: View {
         }
         .onDisappear { if let m = flagMonitor { NSEvent.removeMonitor(m); flagMonitor = nil } }
     }
-
-    // MARK: List (agenda)
-
-    struct AgendaEntry: Identifiable {
-        let id: String
-        let time: Date
-        let task: TaskItem
-        let sub: Subtask?
-    }
-
-    func agenda(_ items: [TaskItem]) -> some View {
-        var entries = items.map { AgendaEntry(id: $0.id.uuidString, time: $0.dueDate ?? day, task: $0, sub: nil) }
-        for t in app.data.tasks {
-            for s in t.subtasks where s.due.map({ cal.isDate($0, inSameDayAs: day) }) ?? false {
-                entries.append(AgendaEntry(id: s.id.uuidString, time: s.due!, task: t, sub: s))
-            }
-        }
-        entries.sort { $0.time < $1.time }
-        return Group {
-            if entries.isEmpty {
-                ContentUnavailableView {
-                    Label("Nothing planned", lucide: "calendar", size: 32)
-                } description: {
-                    Text("Add a task or event above, or drag one in from “No date”")
-                }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                List(entries) { e in AgendaRow(entry: e, onEdit: { onEdit(e.task) }) }
-                    .dropDestination(for: String.self) { items, _ in
-                        for id in droppedIDs(items) { app.move(id, toDay: day) }
-                        return true
-                    }
-            }
-        }
-    }
-}
-
-struct AgendaRow: View {
-    @EnvironmentObject var app: AppState
-    let entry: DayView.AgendaEntry
-    var onEdit: () -> Void
-    @State private var quickEdit = false
-    @State private var renaming = false
-
-    var body: some View {
-        let t = entry.task
-        let color = app.itemColor(t)
-        let done = entry.sub?.done ?? t.done
-        let title = entry.sub?.title ?? t.title
-        let small = Font.system(size: 11 * app.settings.uiScale)
-        HStack(spacing: 10) {
-            VStack(alignment: .trailing, spacing: 1) {
-                Text(entry.time.formatted(date: .omitted, time: .shortened)).monospacedDigit()
-                if entry.sub == nil {
-                    Text(fmtDuration(app.minutes(t))).font(small).foregroundStyle(.secondary)
-                }
-            }
-            .frame(width: 76 * app.settings.uiScale, alignment: .trailing)
-            RoundedRectangle(cornerRadius: 2).fill(color).frame(width: 4)
-            Button {
-                if let s = entry.sub { app.toggleSubtask(s.id, in: t.id) } else { app.toggleDone(t.id) }
-            } label: {
-                Image.lucide(done ? "circle-check" : "circle").foregroundStyle(done ? Color.green : color)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(done ? "Mark \(title) not done" : "Mark \(title) done")
-            VStack(alignment: .leading, spacing: 2) {
-                if renaming && entry.sub == nil {
-                    RenameField(id: t.id, active: $renaming)
-                } else {
-                    Text(title).strikethrough(done).foregroundStyle(done ? .secondary : .primary)
-                }
-                Group {
-                    if entry.sub != nil { Text("Subtask of \(t.title)") }
-                    else if t.isEvent { Text(t.notes.isEmpty ? "Event" : "Event · \(t.notes)").lineLimit(1) }
-                    else { Text("Focus · \(t.completedPomodoros)/\(t.plannedPomodoros) pomodoros" + (t.project.map { " · \($0)" } ?? "")) }
-                }
-                .font(small).foregroundStyle(.secondary)
-            }
-            Spacer()
-            if entry.sub == nil && !t.isEvent && !t.done {
-                Button { app.startTask(t.id) } label: { Image.lucide("circle-play") }
-                    .buttonStyle(.borderless).help("Focus on this").accessibilityLabel("Start focus on \(t.title)")
-            }
-        }
-        .padding(.vertical, 4)
-        .contentShape(Rectangle())
-        .onTapGesture(count: 2) { if entry.sub == nil { renaming = true } }
-        .popover(isPresented: $quickEdit, arrowEdge: .trailing) {
-            QuickEditPopover(id: t.id, onFullEdit: onEdit).environmentObject(app)
-        }
-        .contextMenu {
-            Button("Rename") { renaming = true }.disabled(entry.sub != nil)
-            Button("Quick Edit…") { quickEdit = true }
-            Button("Edit…", action: onEdit)
-            Button(t.done ? "Mark Not Done" : "Mark Done") { app.toggleDone(t.id) }
-            if !t.isEvent && !t.done { Button("Focus on This") { app.startTask(t.id) } }
-            Divider()
-            Button("Delete", role: .destructive) { app.deleteTask(t.id) }
-        }
-        .draggable(t.id.uuidString)
-        .listRowBackground(t.isEvent && entry.sub == nil ? color.opacity(app.settings.eventOpacity) : Color.clear)
-    }
 }
 
 struct TaskEditor: View {
@@ -4925,9 +6324,9 @@ struct TaskEditor: View {
                 Section {
                     Picker("Priority", selection: t.priority) { ForEach(Priority.allCases) { Text($0.label).tag($0) } }
                         .pickerStyle(.segmented)
-                    Picker("Project", selection: t.project) {
-                        Text("None").tag(String?.none)
-                        ForEach(app.data.projects, id: \.self) { Text($0).tag(Optional($0)) }
+                    Picker("Group", selection: t.group) {
+                        Text("None").tag(UUID?.none)
+                        ForEach(app.data.groups) { Text($0.name).tag(Optional($0.id)) }
                     }
                     TextField("Tags (comma separated)", text: $tagText)
                         .onChange(of: tagText) {
@@ -5008,7 +6407,7 @@ struct DayStatsPopover: View {
     var body: some View {
         let s = summary
         VStack(alignment: .leading, spacing: 8) {
-            Text(day.formatted(.dateTime.weekday(.wide).month(.wide).day().year())).font(.headline)
+            Text(day.formatted(.dateTime.weekday(.wide).month(.wide).day().year())).font(.app(size: 15 * AppState.shared.settings.uiScale, weight: .semibold))
             Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 4) {
                 GridRow {
                     Text("Day").foregroundStyle(.secondary)
@@ -5018,7 +6417,7 @@ struct DayStatsPopover: View {
                 GridRow { Text("Worked").foregroundStyle(.secondary); Text(fmtMinutes(s.hours * 60)) }
                 if s.manualHours > 0 && s.timedMin >= 1 {
                     GridRow { Text("").foregroundStyle(.secondary)
-                        Text("timer \(fmtMinutes(s.timedMin)) · by hand \(fmtMinutes(s.manualHours * 60))").font(.caption).foregroundStyle(.secondary) }
+                        Text("timer \(fmtMinutes(s.timedMin)) · by hand \(fmtMinutes(s.manualHours * 60))").font(.app(size: 11 * AppState.shared.settings.uiScale)).foregroundStyle(.secondary) }
                 }
                 if s.pomodoros > 0 { GridRow { Text("Pomodoros").foregroundStyle(.secondary); Text("\(s.pomodoros)") } }
                 if s.openSessions > 0 { GridRow { Text("Uninterrupted").foregroundStyle(.secondary); Text("\(s.openSessions) · \(fmtMinutes(s.openMin))") } }
@@ -5028,11 +6427,11 @@ struct DayStatsPopover: View {
             }
             .monospacedDigit()
             Label(s.hasNote ? "Has a journal entry" : "No journal entry", lucide: s.hasNote ? "book-open-text" : "book", size: 12)
-                .font(.caption).foregroundStyle(.secondary)
+                .font(.app(size: 11 * AppState.shared.settings.uiScale)).foregroundStyle(.secondary)
             Button(action: openGarden) { Label(s.journaled ? "Open in Garden" : "Journal This Day", lucide: "sprout") }
                 .keyboardShortcut(.defaultAction)
         }
-        .font(.system(size: 13 * app.settings.uiScale))
+        .font(.app(size: 13 * app.settings.uiScale))
         .padding(14)
         .frame(minWidth: 230, alignment: .leading)
     }
@@ -5065,15 +6464,15 @@ struct GardenPlots: View {
     }
 
     var body: some View {
-        let small = Font.system(size: 10 * app.settings.uiScale)
+        let small = Font.app(size: 10 * app.settings.uiScale)
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
-                Text("Garden").font(.headline)
+                Text("Garden").font(.app(size: 15 * AppState.shared.settings.uiScale, weight: .semibold))
                 Spacer()
                 Button { step(-1) } label: { Image.lucide("chevron-left") }
                     .accessibilityLabel(mode == "Year" ? "Previous year" : "Previous month")
                 Text(title)
-                    .font(.system(size: 13 * app.settings.uiScale, weight: .semibold))
+                    .font(.app(size: 13 * app.settings.uiScale, weight: .semibold))
                     .frame(minWidth: 130 * app.settings.uiScale)
                     .contentTransition(.numericText())
                 Button { step(1) } label: { Image.lucide("chevron-right") }
@@ -5130,7 +6529,7 @@ struct GardenPlots: View {
         return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 7), spacing: 6) {
             ForEach(0..<7, id: \.self) { i in
                 Text(symbols[(i + cal.firstWeekday - 1) % 7])
-                    .font(.system(size: 10 * app.settings.uiScale)).foregroundStyle(.secondary)
+                    .font(.app(size: 10 * app.settings.uiScale)).foregroundStyle(.secondary)
             }
             ForEach(0..<lead, id: \.self) { _ in Color.clear.frame(height: 1) }
             ForEach(0..<count, id: \.self) { i in
@@ -5152,7 +6551,7 @@ struct GardenPlots: View {
             DayPlot(day: d, summary: s)
                 .frame(width: 48 * app.settings.uiScale, height: 56 * app.settings.uiScale)
             Text("\(number)")
-                .font(.system(size: 10 * app.settings.uiScale, weight: isToday ? .semibold : .regular))
+                .font(.app(size: 10 * app.settings.uiScale, weight: isToday ? .semibold : .regular))
                 .foregroundStyle(isToday ? Color.primary : Color.secondary)
         }
         .padding(.vertical, 5)
@@ -5222,9 +6621,9 @@ struct GardenPlots: View {
                      faded: future)
                 .frame(width: 76 * app.settings.uiScale, height: 88 * app.settings.uiScale)
             Text(start.formatted(.dateTime.month(.wide)))
-                .font(.system(size: 12 * app.settings.uiScale, weight: isNow ? .semibold : .medium))
+                .font(.app(size: 12 * app.settings.uiScale, weight: isNow ? .semibold : .medium))
             Text(caption)
-                .font(.system(size: 10 * app.settings.uiScale)).foregroundStyle(.secondary)
+                .font(.app(size: 10 * app.settings.uiScale)).foregroundStyle(.secondary)
                 .monospacedDigit().lineLimit(1)
         }
         .padding(.vertical, 8)
@@ -5255,9 +6654,9 @@ struct StatsView: View {
     func card(_ title: String, _ value: String, _ icon: String, sub: String = "") -> some View {
         VStack(alignment: .leading, spacing: 5) {
             Label(title, lucide: icon).foregroundStyle(.secondary).lineLimit(1)
-            Text(value).font(.system(size: 24 * app.settings.uiScale, weight: .semibold, design: .rounded)).monospacedDigit()
+            Text(value).font(.app(size: 24 * app.settings.uiScale, weight: .semibold)).monospacedDigit()
                 .contentTransition(.numericText())
-            Text(sub.isEmpty ? " " : sub).font(.system(size: 10.5 * app.settings.uiScale)).foregroundStyle(.secondary).lineLimit(1)
+            Text(sub.isEmpty ? " " : sub).font(.app(size: 10.5 * app.settings.uiScale)).foregroundStyle(.secondary).lineLimit(1)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(14)
@@ -5266,6 +6665,11 @@ struct StatsView: View {
     }
 
     func days(_ n: Int) -> String { "\(n) day\(n == 1 ? "" : "s")" }
+
+    func groupName(of taskID: UUID?) -> String {
+        guard let id = taskID, let t = app.data.tasks.first(where: { $0.id == id }) else { return "No task" }
+        return app.group(t.group)?.name ?? t.project ?? "No group"
+    }
 
     var body: some View {
         let cal = Calendar.current
@@ -5303,7 +6707,7 @@ struct StatsView: View {
         let flips = app.data.coinFlips.filter { $0.date >= from && $0.date < to }
         let color = app.color(for: .work)
         let byProject = Dictionary(grouping: sessions) { s in
-            s.taskID.flatMap { id in app.data.tasks.first { $0.id == id } }.map { $0.project ?? "No project" } ?? "No task"
+            groupName(of: s.taskID)
         }.mapValues { $0.reduce(0) { $0 + $1.minutes } }.sorted { $0.value > $1.value }
         let byHour = Dictionary(grouping: sessions) { cal.component(.hour, from: $0.start) }
             .mapValues { $0.reduce(0) { $0 + $1.minutes } }
@@ -5329,11 +6733,11 @@ struct StatsView: View {
                 // The period on show in the garden
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(alignment: .firstTextBaseline) {
-                        Text(title).font(.headline)
+                        Text(title).font(.app(size: 15 * AppState.shared.settings.uiScale, weight: .semibold))
                         Text(elapsed == 0 ? "nothing recorded yet" : "\(days(elapsed)) so far")
-                            .font(.system(size: 11 * app.settings.uiScale)).foregroundStyle(.secondary)
+                            .font(.app(size: 11 * app.settings.uiScale)).foregroundStyle(.secondary)
                     }
-                    Text("Days").font(.system(size: 11 * app.settings.uiScale, weight: .semibold)).foregroundStyle(.secondary)
+                    Text("Days").font(.app(size: 11 * app.settings.uiScale, weight: .semibold)).foregroundStyle(.secondary)
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 150 * app.settings.uiScale), spacing: 12)], spacing: 12) {
                         card("Journaled", "\(journaled)", "book-open-text", sub: elapsed > 0 ? "of \(days(elapsed))" : "")
                         card("Productive days", "\(productive)", "thumbs-up",
@@ -5341,7 +6745,7 @@ struct StatsView: View {
                         card("Unproductive days", "\(unproductive)", "thumbs-down")
                         card("Nothing at all", "\(nothing)", "moon", sub: "no journal, hours or sessions")
                     }
-                    Text("Work").font(.system(size: 11 * app.settings.uiScale, weight: .semibold)).foregroundStyle(.secondary)
+                    Text("Work").font(.app(size: 11 * app.settings.uiScale, weight: .semibold)).foregroundStyle(.secondary)
                         .padding(.top, 4)
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 150 * app.settings.uiScale), spacing: 12)], spacing: 12) {
                         card("Hours worked", fmtMinutes(hours * 60), "hourglass",
@@ -5358,7 +6762,7 @@ struct StatsView: View {
 
                 HStack(alignment: .top, spacing: 24) {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("Timer sessions by project").font(.headline)
+                        Text("Timer sessions by group").font(.app(size: 15 * AppState.shared.settings.uiScale, weight: .semibold))
                         if byProject.isEmpty { Text("No sessions in \(title)").foregroundStyle(.secondary) }
                         ForEach(byProject, id: \.key) { k, v in
                             HStack {
@@ -5371,7 +6775,7 @@ struct StatsView: View {
                     }
                     .frame(maxWidth: .infinity)
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("Time of day").font(.headline)
+                        Text("Time of day").font(.app(size: 15 * AppState.shared.settings.uiScale, weight: .semibold))
                         Chart((0..<24).map { ($0, byHour[$0] ?? 0) }, id: \.0) { h, m in
                             BarMark(x: .value("Hour", h), y: .value("Minutes", m)).foregroundStyle(color.opacity(0.7))
                         }
@@ -5381,7 +6785,7 @@ struct StatsView: View {
                     .frame(maxWidth: .infinity)
                 }
 
-                Text("Recent sessions").font(.headline)
+                Text("Recent sessions").font(.app(size: 15 * AppState.shared.settings.uiScale, weight: .semibold))
                 let recent = app.data.sessions.suffix(15).reversed()
                 if recent.isEmpty { Text("Sessions you run with the timer show up here").foregroundStyle(.secondary) }
                 ForEach(Array(recent)) { s in
@@ -5401,7 +6805,7 @@ struct StatsView: View {
             }
             .padding(24)
         }
-        .navigationTitle("Statistics")
+        .paneTitle("Statistics")
         .onAppear { anchor = app.today }
     }
 }
@@ -5432,7 +6836,7 @@ struct CoinFace: View {
             Circle().strokeBorder(Color.white.opacity(0.3), lineWidth: size * 0.006).padding(size * 0.089)
             VStack(spacing: size * 0.035) {
                 Image(systemName: work ? "bolt.fill" : "cup.and.saucer.fill")
-                    .font(.system(size: size * (work ? 0.25 : 0.22), weight: .semibold))
+                    .font(.app(size: size * (work ? 0.25 : 0.22), weight: .semibold))
                 Text(work ? "START\nWORKING" : "RELAX\nFOR A BIT")
                     .font(.system(size: size * 0.082, weight: .heavy, design: .rounded))
                     .tracking(size * 0.008)
@@ -5614,7 +7018,7 @@ struct CoinFlipView: View {
                 .padding(.bottom, 18)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .navigationTitle("Coin Flip")
+        .paneTitle("Coin Flip")
         .onAppear(perform: runPendingEdgeFlip)
         .onChange(of: app.pendingEdgeFlip) { runPendingEdgeFlip() }
     }
@@ -5716,8 +7120,8 @@ struct CoinFlipView: View {
     }
 
     @ViewBuilder var caption: some View {
-        let small = Font.system(size: 13 * app.settings.uiScale)
-        let big = Font.system(size: 30 * app.settings.uiScale, weight: .semibold, design: .rounded)
+        let small = Font.app(size: 13 * app.settings.uiScale)
+        let big = Font.app(size: 30 * app.settings.uiScale, weight: .semibold)
         VStack(spacing: 10) {
             switch outcome {
             case .work?, .rest?:
@@ -5774,12 +7178,12 @@ struct CoinFlipView: View {
     @ViewBuilder func edgeCaption(_ i: Int, big: Font, small: Font) -> some View {
         let m = Self.edgeMessages[i]
         Text("It landed on its edge")
-            .font(.system(size: 11 * app.settings.uiScale, weight: .semibold))
+            .font(.app(size: 11 * app.settings.uiScale, weight: .semibold))
             .foregroundStyle(Self.edgeColor)
-        Text(m.title).font(i == 4 ? .system(size: 20 * app.settings.uiScale, weight: .semibold, design: .rounded) : big)
+        Text(m.title).font(i == 4 ? .app(size: 20 * app.settings.uiScale, weight: .semibold) : big)
         if !m.subtitle.isEmpty {
             Text(m.subtitle)
-                .font(i == 4 ? .system(size: 17 * app.settings.uiScale, weight: .semibold, design: .rounded) : small)
+                .font(i == 4 ? .app(size: 17 * app.settings.uiScale, weight: .semibold) : small)
                 .foregroundStyle(i == 4 ? Self.edgeColor : .secondary)
         }
         VStack(alignment: .leading, spacing: 6) {
@@ -5829,7 +7233,7 @@ struct CoinFlipView: View {
             let e = history.count - w - r
             HStack(spacing: 6) {
                 Text("\(history.count) flip\(history.count == 1 ? "" : "s") · \(w) work · \(r) relax")
-                    .font(.system(size: 11 * app.settings.uiScale)).foregroundStyle(.secondary)
+                    .font(.app(size: 11 * app.settings.uiScale)).foregroundStyle(.secondary)
                     .monospacedDigit()
                 // One gold dot for every time it has landed on its edge.
                 ForEach(0..<e, id: \.self) { _ in
@@ -6311,6 +7715,17 @@ struct ShortcutSettings: View {
     @EnvironmentObject var app: AppState
     var body: some View {
         Form {
+            Section {
+                Picker("Hold to drag", selection: $app.settings.dragModifier) {
+                    Text("Nothing (just drag)").tag("none")
+                    Text("Shift ⇧").tag("shift")
+                    Text("Option ⌥").tag("option")
+                    Text("Command ⌘").tag("command")
+                    Text("Control ⌃").tag("control")
+                }
+            } header: { Text("Dragging") } footer: {
+                Text("Tasks, groups and sidebar views drag as soon as you move the mouse. If that gets in your way, choose a key to hold while dragging.")
+            }
             Section {
                 ForEach(ShortcutAction.allCases, id: \.self) { a in
                     let b = Binding(get: { app.settings.shortcuts[a.rawValue] ?? a.defaultKeys },

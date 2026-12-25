@@ -8,7 +8,8 @@ A personal macOS focus and journaling app, written as a single SwiftUI file. Wor
 - **Focus timer** — pomodoro cycles with presets and quick starts, plus *uninterrupted* sessions that just count up until you finish.
 - **Statistics** — the garden by month or year, journal and productive streaks, hours, pomodoros, tasks and distractions.
 - **Notes** — a simple Notes-style list and editor.
-- **Tasks and calendar** — quick-entry tasks with subtasks, projects, tags and reminders, and a draggable day / week / month calendar with events.
+- **Tasks and calendar** — quick-entry tasks with subtasks, tags and reminders, organised into colour-coded groups (a grid of bubbles). Drag tasks to reorder, between groups, onto sidebar lists or onto the calendar; shift-click to move several at once; ⌘Z undoes it.
+- **Side by side** — drag any sidebar item to the right edge to open it next to the current view.
 - **Coin flip** — work or rest, decided by a coin (it very occasionally lands on its edge).
 - Focus helpers: ambient noise, app and website blocking, distraction log, menu bar timer, focus mode.
 
@@ -22,6 +23,6 @@ Requires macOS 14+ and the Xcode command line tools.
 
 This compiles `Pomodoro.swift`, bundles `build/Pomodoro.app`, signs it ad hoc and installs it to `~/Applications`.
 
-Icons are [Lucide](https://lucide.dev) (ISC license, see `icons/LICENSE`), bundled as SVGs in `icons/`.
+Icons are [Lucide](https://lucide.dev) (ISC license, see `icons/LICENSE`), bundled as SVGs in `icons/`. The typeface is [Familjen Grotesk](https://fonts.google.com/specimen/Familjen+Grotesk) (SIL Open Font License, see `fonts/OFL.txt`).
 
 Data is stored locally in `~/Library/Application Support/Pomodoro/` (or a folder you pick in Settings ▸ Data).

@@ -62,6 +62,10 @@ fi
 mkdir -p "$APP/Contents/Resources/Icons"
 cp icons/*.svg icons/LICENSE "$APP/Contents/Resources/Icons/"
 
+# Interface font: Familjen Grotesk (SIL Open Font License)
+mkdir -p "$APP/Contents/Resources/Fonts"
+cp fonts/FamiljenGrotesk.ttf fonts/OFL.txt "$APP/Contents/Resources/Fonts/"
+
 codesign --force --sign - "$APP"
 
 mkdir -p ~/Applications
