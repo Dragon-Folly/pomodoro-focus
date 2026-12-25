@@ -3077,6 +3077,7 @@ struct SessionDots: View {
 
 struct TimerScreen: View {
     @EnvironmentObject var app: AppState
+    @State private var showSessions = false
     @AppStorage("sidebarMode") private var sidebarMode = "full"
 
     var openTasks: [TaskItem] { app.tasks(.all, search: "", showDone: false, sort: .manual) }
@@ -3147,13 +3148,17 @@ struct TimerScreen: View {
                 .frame(maxWidth: .infinity)
             }
         }
-        .overlay(alignment: .topTrailing) { TodaySessionsPanel().padding(.top, 6).padding(.trailing, 28) }
         .overlay(alignment: .bottomTrailing) {
             // With the sidebar hidden, Settings sits in the window's bottom-right corner: stay clear of it.
             DistractionButton().padding(14).padding(.trailing, sidebarMode == "hidden" ? 34 : 0)
         }
         .paneTitle("Timer")
         .paneToolbar {
+            Button { showSessions.toggle() } label: { Label("Today's sessions", lucide: "list-ordered", size: 16) }
+                .help("Today's sessions")
+                .popover(isPresented: $showSessions, arrowEdge: .bottom) {
+                    TodaySessionsPanel(inPopover: true).environmentObject(app)
+                }
             Button { app.focusMode = true } label: { Label("Focus Mode", lucide: "eye-off", size: 16) }
                 .help("Distraction-free mode")
             Button { app.toggleFullScreenTimer() } label: { Label("Full Screen", lucide: "maximize-2", size: 16) }
@@ -4076,15 +4081,24 @@ struct DistractionSheet: View {
 /// Collapsible list of today's sessions (top-right of the Timer). Click one to write notes about it.
 struct TodaySessionsPanel: View {
     @EnvironmentObject var app: AppState
-    @AppStorage("showTodaySessions") private var expanded = false
+    @AppStorage("showTodaySessions") private var expandedSetting = false
+    var inPopover = false
+    var expanded: Bool { inPopover || expandedSetting }
 
     var body: some View {
         let (s, e) = app.todayRange
         let sessions = app.data.sessions.filter { $0.start >= s && $0.start < e }.sorted { $0.start < $1.start }
         let focus = sessions.filter { $0.kind == .work }
         VStack(alignment: .leading, spacing: 6) {
+            if inPopover {
+                HStack {
+                    Text("Today's sessions").font(.app(size: 14 * app.settings.uiScale, weight: .semibold))
+                    Spacer()
+                    Text("\(sessions.count)").foregroundStyle(.secondary).monospacedDigit()
+                }
+            } else {
             Button {
-                withAnimation(app.motion) { expanded.toggle() }
+                withAnimation(app.motion) { expandedSetting.toggle() }
             } label: {
                 HStack(spacing: 6) {
                     Image.lucide("chevron-right", size: 12)
@@ -4098,6 +4112,7 @@ struct TodaySessionsPanel: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(expanded ? "Hide today's sessions" : "Show today's sessions, \(sessions.count) so far")
+            }
             if expanded {
                 Divider()
                 if sessions.isEmpty && app.isIdle {
@@ -4117,10 +4132,10 @@ struct TodaySessionsPanel: View {
                 }
             }
         }
-        .padding(10)
-        .frame(width: 270 * app.settings.uiScale)
-        .background(RoundedRectangle(cornerRadius: 12).fill(.regularMaterial))
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.secondary.opacity(0.2)))
+        .padding(inPopover ? 14 : 10)
+        .frame(width: (inPopover ? 300 : 270) * app.settings.uiScale)
+        .background(inPopover ? nil : RoundedRectangle(cornerRadius: 12).fill(.regularMaterial))
+        .overlay(inPopover ? nil : RoundedRectangle(cornerRadius: 12).stroke(Color.secondary.opacity(0.2)))
     }
 }
 
@@ -4425,7 +4440,7 @@ struct NotesView: View {
     var body: some View {
         let notes = shown
         let pinned = notes.filter(\.pinned), rest = notes.filter { !$0.pinned }
-        HSplitView {
+        HStack(spacing: 0) {
             VStack(spacing: 0) {
                 HStack(spacing: 6) {
                     HStack(spacing: 4) {
@@ -4461,7 +4476,9 @@ struct NotesView: View {
                     .font(.app(size: 10 * app.settings.uiScale)).foregroundStyle(.tertiary)
                     .padding(.vertical, 6)
             }
-            .frame(minWidth: 190, idealWidth: 250, maxWidth: 360)
+            .frame(width: 270 * app.settings.uiScale)
+
+            Divider()
 
             Group {
                 if let note = selectedNote {
@@ -4484,8 +4501,6 @@ struct NotesView: View {
             .frame(minWidth: 320, maxWidth: .infinity, maxHeight: .infinity)
             .background(Color(nsColor: .textBackgroundColor))
         }
-        // The split view is AppKit's and doesn't make room for the page header by itself.
-        .padding(.top, inlineControls && !inSidePane ? 58 * app.settings.uiScale : 0)
         .paneTitle("Notes")
         .paneToolbar {
             Button { if let n = selectedNote { togglePin(n.id) } } label: {
