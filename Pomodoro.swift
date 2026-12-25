@@ -2349,7 +2349,6 @@ struct RootView: View {
                                 }
                         }
                         .environment(\.inlineControls, true)
-                        .toolbar(.hidden, for: .windowToolbar)
                         .overlayPreferenceValue(PaneItemsKey.self, alignment: .top) { items in
                             // The page header: its title on the left, its few controls on the right, one calm row.
                             HStack(spacing: 12) {
@@ -2402,6 +2401,7 @@ struct RootView: View {
         }
         .ignoresSafeArea(.container, edges: .top)
         .coordinateSpace(name: "root")
+        .background(WindowChrome().frame(width: 0, height: 0))
         .overlay { PageDragChip() }
         .overlay {
             if splash && !app.settings.reduceMotion {
@@ -2428,6 +2428,28 @@ struct SoftButton: ViewModifier {
 }
 
 /// One page of the app, in the main area, a side view or its own window.
+/// Keeps the window's own close / minimize / full-screen buttons while its title bar stays invisible.
+struct WindowChrome: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        let v = ChromeView()
+        return v
+    }
+    func updateNSView(_ v: NSView, context: Context) { (v as? ChromeView)?.apply() }
+
+    final class ChromeView: NSView {
+        override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); apply() }
+        func apply() {
+            guard let w = window else { return }
+            w.titleVisibility = .hidden
+            w.titlebarAppearsTransparent = true
+            w.styleMask.insert(.fullSizeContentView)
+            for b in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
+                w.standardWindowButton(b)?.isHidden = false
+            }
+        }
+    }
+}
+
 struct PageContent: View {
     let page: Page
     var body: some View {
@@ -4455,6 +4477,7 @@ struct NotesView: View {
                     .background(RoundedRectangle(cornerRadius: 7).fill(Color.secondary.opacity(0.12)))
                     Button(action: newNote) { Image.lucide("square-pen", size: 16) }
                         .buttonStyle(.borderless)
+                        .foregroundStyle(Color.primary.opacity(0.65))
                         .help("New note (⌘N)")
                         .accessibilityLabel("New note")
                 }
@@ -4955,10 +4978,13 @@ struct TaskListView: View {
                 .help("Sort, show done and more")
             } else {
                 Picker("Sort", selection: $sortRaw) { ForEach(TaskSort.allCases, id: \.self) { Text($0.rawValue).tag($0.rawValue) } }
+                    .labelsHidden()
                     .help("Sort order — dragging a task switches to your own order")
                     .fixedSize()
                 if filter != .completed { Toggle("Show done", isOn: $showDone).fixedSize() }
                 Menu { moreItems(items) } label: { Label("More", lucide: "circle-ellipsis", size: 16) }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
                     .fixedSize()
             }
         }
@@ -6739,7 +6765,7 @@ struct StatsView: View {
                             : today.journaled ? "journaled" : "not journaled yet")
                     card("Journal streak", days(js.current), "flame", sub: "best \(days(js.best))")
                     card("Productive streak", days(ps.current), "thumbs-up", sub: "best \(days(ps.best))")
-                    card("Pomodoros today", "\(app.pomodorosToday) / \(app.settings.dailyGoal)", "target",
+                    card("Pomodoros today", "\(app.pomodorosToday)", "target",
                          sub: today.openSessions > 0 ? "+ \(today.openSessions) uninterrupted" : "")
                 }
 
