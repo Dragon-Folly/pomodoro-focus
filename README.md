@@ -10,10 +10,13 @@ A personal macOS focus and journaling app, written as a single SwiftUI file. Wor
 - **Notes** — a simple Notes-style list and editor.
 - **Tasks and calendar** — quick-entry tasks with subtasks, tags and reminders, organised into colour-coded groups (a grid of bubbles). Drag tasks to reorder, between groups, onto sidebar lists or onto the calendar; shift-click to move several at once; ⌘Z undoes it.
 - **Side by side** — drag any sidebar item to the right edge to open it next to the current view.
+- **Study sessions** — mark any task as a planned study session (green strip) instead of a due date (red strip); right-click a due date ▸ Add Study Session to block out time before it.
 - **Duplicate** — right-click a task or calendar card ▸ Duplicate (the copy is named "Task (2)" and lands right after the original), or hold ⌥ while dropping on the calendar to place a copy.
 - **Assistant** — a chat (sidebar ▸ Assistant, or the ✦ button on task lists to open it beside them) that moves, splits, renames and plans tasks. Plain commands ("move essay to tomorrow 3pm", "split essay into 3") run locally for free; anything else goes to Claude (default Claude Haiku 5.5, low effort) with your API key from Settings ▸ Assistant, stored in the Keychain.
 - **Coin flip** — work or rest, decided by a coin (it very occasionally lands on its edge).
 - Focus helpers: ambient noise, app and website blocking, distraction log, menu bar timer, focus mode.
+
+See [CHANGELOG.md](CHANGELOG.md) for what changed in each version.
 
 ## Build
 
