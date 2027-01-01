@@ -68,6 +68,7 @@ struct TaskItem: Codable, Identifiable, Hashable {
     var isEvent = false               // calendar event (errand, appointment…) rather than a focus task
     var durationMinutes: Int?         // nil = automatic (planned pomodoros, or the default event length)
     var color: String?                // nil = automatic (priority / event color)
+    var isStudy = false               // a planned study session (green), as opposed to a due date (accent red)
     var group: UUID?                  // the bubble it sits in (nil = ungrouped)
     var order: Double = 0             // its place when tasks are in your own order (drag to change)
 }
@@ -95,8 +96,26 @@ extension TaskItem {
         isEvent = try c.decodeIfPresent(Bool.self, forKey: .isEvent) ?? false
         durationMinutes = try c.decodeIfPresent(Int.self, forKey: .durationMinutes)
         color = try c.decodeIfPresent(String.self, forKey: .color)
+        isStudy = try c.decodeIfPresent(Bool.self, forKey: .isStudy) ?? false
         group = try c.decodeIfPresent(UUID.self, forKey: .group)
         order = try c.decodeIfPresent(Double.self, forKey: .order) ?? 0
+    }
+}
+
+/// What a calendar item is: a task with a due date (accent strip), a planned study session (green strip),
+/// or an event (tinted card). Stored as `isEvent` / `isStudy` on the task.
+enum ItemKind: String, CaseIterable, Identifiable {
+    case task, study, event
+    var id: String { rawValue }
+    var label: String { switch self { case .task: "Due date"; case .study: "Study session"; case .event: "Event" } }
+    var short: String { switch self { case .task: "Task"; case .study: "Study"; case .event: "Event" } }
+    var icon: String { switch self { case .task: "timer"; case .study: "book-open-text"; case .event: "calendar" } }
+}
+
+extension TaskItem {
+    var kind: ItemKind {
+        get { isEvent ? .event : isStudy ? .study : .task }
+        set { isEvent = newValue == .event; isStudy = newValue == .study }
     }
 }
 
@@ -328,6 +347,7 @@ struct Settings: Codable, Equatable {
     var dragModifier = "none"            // none | shift | option | command | control: hold it to drag tasks and views
     // Calendar events
     var eventColor = "#7BC47F"           // soft green
+    var studyColor = "#30A46C"           // the strip on planned study sessions
     var eventOpacity = 0.22              // background strength, so events sit behind focus tasks
     var defaultEventMinutes = 60
     var eventsInToday = true
@@ -1568,9 +1588,9 @@ final class AppState: ObservableObject {
     }
 
     /// Quick-add syntax: "Write report #tag @Project !2 ~3" (!1–3 priority, ~N planned pomodoros).
-    func addTask(_ raw: String, due: Date? = nil, context: TaskFilter, isEvent: Bool = false) {
+    func addTask(_ raw: String, due: Date? = nil, context: TaskFilter, kind: ItemKind = .task) {
         var t = TaskItem(title: "")
-        t.isEvent = isEvent
+        t.kind = kind
         var words: [String] = []
         for w in raw.split(separator: " ").map(String.init) {
             if w.hasPrefix("#"), w.count > 1 { t.tags.append(String(w.dropFirst())) }
@@ -1677,6 +1697,30 @@ final class AppState: ObservableObject {
         return c.id
     }
 
+    /// Plans a study session for a task (a test, an essay due…): a green copy named "Study: <task>",
+    /// the day before it at the same time (or an hour from now if that's already past).
+    @discardableResult
+    func addStudySession(for id: UUID) -> UUID? {
+        guard let t = data.tasks.first(where: { $0.id == id }) else { return nil }
+        let base = t.title.replacingOccurrences(of: #"\s\(\d+\)$"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: "Study: ", with: "")
+        var due: Date? = nil
+        if let d = t.dueDate {
+            let soon = Calendar.current.date(bySettingHour: Calendar.current.component(.hour, from: Date()) + 1, minute: 0, second: 0, of: Date()) ?? Date()
+            due = max(Calendar.current.date(byAdding: .day, value: -1, to: d) ?? d, min(soon, d))
+        }
+        var made: UUID?
+        undoable("Add Study Session") {
+            guard let c = duplicateTask(id, due: .some(due)), let i = data.tasks.firstIndex(where: { $0.id == c }) else { return }
+            let name = "Study: \(base)"
+            data.tasks[i].title = data.tasks.contains { $0.title == name && $0.id != c } ? copyTitle(name) : name
+            data.tasks[i].isStudy = true
+            data.tasks[i].isEvent = false
+            made = c
+        }
+        return made
+    }
+
     func flash(_ id: UUID) {
         highlighted = id
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
@@ -1743,6 +1787,7 @@ final class AppState: ObservableObject {
     func itemColor(_ t: TaskItem) -> Color {
         if let c = t.color, !c.isEmpty { return Color(hex: c) }
         if t.isEvent { return Color(hex: settings.eventColor) }
+        if t.isStudy { return Color(hex: settings.studyColor) }
         return t.priority == .none ? Color(hex: settings.accentColor) : t.priority.color
     }
 
@@ -4888,6 +4933,10 @@ struct TaskRow: View {
                 }
             }
             Button("Duplicate") { app.duplicateTask(t.id) }
+            if !t.isEvent {
+                Button(t.isStudy ? "Make Due Date" : "Make Study Session") { app.binding(for: t.id).wrappedValue.isStudy.toggle() }
+                if !t.isStudy { Button("Add Study Session") { app.addStudySession(for: t.id) } }
+            }
             Button("Add to Calendar App") { app.addToCalendar([t]) }.disabled(t.dueDate == nil)
             Divider()
             Button("Delete", role: .destructive) { app.deleteTask(t.id) }
@@ -4921,6 +4970,7 @@ struct TaskRow: View {
                 }
                 HStack(spacing: 10) {
                     if t.isEvent { Label("Event", lucide: "calendar", size: 12).foregroundStyle(app.itemColor(t)) }
+                    else if t.isStudy { Label("Study session", lucide: "book-open-text", size: 12).foregroundStyle(app.itemColor(t)) }
                     else if showGroup, let g = app.group(t.group) {
                         HStack(spacing: 4) {
                             Circle().fill(Color(hex: g.color)).frame(width: 7, height: 7)
@@ -5578,6 +5628,9 @@ struct CompactTaskLine: View {
             Button(t.done ? "Mark Not Done" : "Mark Done") { app.toggleDone(t.id) }
             Button("Focus on This") { app.startTask(t.id) }.disabled(t.done || t.isEvent)
             Button("Duplicate") { app.duplicateTask(t.id) }
+            if !t.isEvent {
+                Button(t.isStudy ? "Make Due Date" : "Make Study Session") { app.binding(for: t.id).wrappedValue.isStudy.toggle() }
+            }
             Divider()
             Button("Delete", role: .destructive) { app.deleteTask(t.id) }
         }
@@ -5725,6 +5778,10 @@ struct TaskCard: View {
                 Button("Edit…", action: onEdit)
                 Button(t.done ? "Mark Not Done" : "Mark Done") { app.toggleDone(t.id) }
                 Button(t.isEvent ? "Make Focus Task" : "Make Event") { app.binding(for: t.id).wrappedValue.isEvent.toggle() }
+                if !t.isEvent {
+                    Button(t.isStudy ? "Make Due Date" : "Make Study Session") { app.binding(for: t.id).wrappedValue.isStudy.toggle() }
+                    if !t.isStudy { Button("Add Study Session") { app.addStudySession(for: t.id) } }
+                }
                 if !t.isEvent { Button("Focus on This") { app.startTask(t.id) } }
                 Button("Duplicate") { app.duplicateTask(t.id) }
                 Button("Remove Date") { app.undoable("Remove Date") { app.move(t.id, to: nil) } }.disabled(t.dueDate == nil)
@@ -5925,9 +5982,8 @@ struct QuickEditPopover: View {
             TextField("Title", text: t.title)
                 .textFieldStyle(.roundedBorder)
                 .font(.app(size: 14 * app.settings.uiScale, weight: .semibold))
-            Picker("Type", selection: t.isEvent) {
-                Label("Focus task", lucide: "timer").tag(false)
-                Label("Event", lucide: "calendar").tag(true)
+            Picker("Type", selection: t.kind) {
+                ForEach(ItemKind.allCases) { k in Label(k.label, lucide: k.icon).tag(k) }
             }
             .pickerStyle(.segmented).labelsHidden()
             DatePicker("Starts", selection: Binding(get: { item.dueDate ?? app.defaultDue() }, set: { app.move(id, to: $0) }))
@@ -5956,14 +6012,13 @@ struct QuickEditPopover: View {
 
 /// Task/Event switch shown next to calendar add bars.
 struct KindPicker: View {
-    @Binding var isEvent: Bool
+    @Binding var kind: ItemKind
     var body: some View {
-        Picker("Type", selection: $isEvent) {
-            Label("Task", lucide: "timer").tag(false)
-            Label("Event", lucide: "calendar").tag(true)
+        Picker("Type", selection: $kind) {
+            ForEach(ItemKind.allCases) { k in Label(k.short, lucide: k.icon).tag(k) }
         }
         .pickerStyle(.segmented).labelsHidden().fixedSize()
-        .help("Focus task (pomodoros) or event (errand, appointment, anything scheduled)")
+        .help("Task with a due date (red strip), planned study session (green strip), or event (errand, appointment)")
     }
 }
 
@@ -5980,7 +6035,7 @@ struct CalendarView: View {
     @State private var openDay: Date?
     @State private var editing: TaskItem?
     @State private var showDone = true
-    @State private var newIsEvent = false
+    @State private var newKind: ItemKind = .task
 
     private var cal: Calendar { Calendar.current }
 
@@ -5994,11 +6049,12 @@ struct CalendarView: View {
                 VStack(spacing: 0) {
                     header
                     HStack(spacing: 8) {
-                        KindPicker(isEvent: $newIsEvent)
-                        QuickEntry(placeholder: newIsEvent ? "Event — e.g. “Get groceries =45m”, Tab for time and date"
-                                                           : "Focus task — Tab for time and date",
+                        KindPicker(kind: $newKind)
+                        QuickEntry(placeholder: newKind == .event ? "Event — e.g. “Get groceries =45m”, Tab for time and date"
+                                                : newKind == .study ? "Study session — Tab for time and date"
+                                                : "Task due — Tab for time and date",
                                    baseDay: cal.startOfDay(for: Date()),
-                                   onSubmit: { title, due in app.addTask(title, due: due, context: .all, isEvent: newIsEvent) })
+                                   onSubmit: { title, due in app.addTask(title, due: due, context: .all, kind: newKind) })
                     }
                     .padding(.horizontal, 28)
                     .padding(.bottom, 10)
@@ -6215,7 +6271,7 @@ struct DayView: View {
     var onBack: () -> Void
     var onEdit: (TaskItem) -> Void
     @State private var targeted = false
-    @State private var newIsEvent = false
+    @State private var newKind: ItemKind = .task
     @State private var resizing: (id: UUID, delta: CGFloat)?
     @State private var moving: (id: UUID, dy: CGFloat, offTimeline: Bool)?
     @State private var dropHoverY: CGFloat?
@@ -6252,10 +6308,11 @@ struct DayView: View {
             }
             .padding(10)
             HStack(spacing: 8) {
-                KindPicker(isEvent: $newIsEvent)
-                QuickEntry(placeholder: newIsEvent ? "Event — e.g. “Groceries =45m”, Tab for time" : "Focus task — Tab for time",
+                KindPicker(kind: $newKind)
+                QuickEntry(placeholder: newKind == .event ? "Event — e.g. “Groceries =45m”, Tab for time"
+                                        : newKind == .study ? "Study session — Tab for time" : "Task due — Tab for time",
                            baseDay: day,
-                           onSubmit: { title, due in app.addTask(title, due: due, context: .all, isEvent: newIsEvent) })
+                           onSubmit: { title, due in app.addTask(title, due: due, context: .all, kind: newKind) })
             }
             .padding(.horizontal, 10)
             .padding(.bottom, 8)
@@ -6448,8 +6505,8 @@ struct DayView: View {
                         Color.clear
                             .contentShape(Rectangle())
                             .onTapGesture(count: 2, coordinateSpace: .local) { loc in
-                                var t = TaskItem(title: newIsEvent ? "New event" : "New task")
-                                t.isEvent = newIsEvent
+                                var t = TaskItem(title: newKind == .event ? "New event" : newKind == .study ? "Study session" : "New task")
+                                t.kind = newKind
                                 t.dueDate = time(atY: loc.y)
                                 app.data.tasks.append(t)
                                 onEdit(t)
@@ -6539,7 +6596,7 @@ struct TaskEditor: View {
                         }
                 }
                 Section("Calendar") {
-                    Picker("Type", selection: t.isEvent) { Text("Focus task").tag(false); Text("Event").tag(true) }
+                    Picker("Type", selection: t.kind) { ForEach(ItemKind.allCases) { Text($0.label).tag($0) } }
                         .pickerStyle(.segmented)
                     DurationRow(id: id)
                     ColorRow(id: id)

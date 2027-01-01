@@ -46,6 +46,7 @@ struct AssistantAction: Codable, Equatable {
     var count: Int?           // split: how many sessions in total
     var group: String?        // set_group, add_task: a group's name (created if new); "" = no group
     var is_event: Bool?       // set_kind, add_task: true = calendar event, false = focus task
+    var is_study: Bool?       // set_kind, add_task: true = planned study session (green), false = due date
     var notes: String?        // set_notes
 
     enum Kind: String, CaseIterable {
@@ -88,7 +89,7 @@ struct AssistantTaskIndex {
             parts.append("\(app.minutes(t))m")
             if !t.isEvent { parts.append("\(t.plannedPomodoros) pomodoros") }
             if let g = app.group(t.group) { parts.append("group \(g.name)") }
-            if t.isEvent { parts.append("event") }
+            if t.isEvent { parts.append("event") } else if t.isStudy { parts.append("study session") }
             if !t.subtasks.isEmpty { parts.append("\(t.subtasks.count) subtasks") }
             return parts.joined(separator: " | ")
         }.joined(separator: "\n")
@@ -157,9 +158,12 @@ enum AssistantActions {
             app.addSubtask(t, due: nil, to: id)
             return "Added “\(t)” under \(name)"
         case .set_kind:
-            guard let ev = a.is_event else { return nil }
-            app.data.tasks[i].isEvent = ev
-            return "\(name) is now \(ev ? "an event" : "a focus task")"
+            guard a.is_event != nil || a.is_study != nil else { return nil }
+            var t = app.data.tasks[i]
+            if let ev = a.is_event { t.isEvent = ev; if ev { t.isStudy = false } }
+            if let st = a.is_study, !t.isEvent { t.isStudy = st }
+            app.data.tasks[i] = t
+            return "\(name) is now \(t.kind == .event ? "an event" : t.kind == .study ? "a study session" : "a due date")"
         case .set_notes:
             app.data.tasks[i].notes = a.notes ?? ""
             return "Updated notes on \(name)"
@@ -173,6 +177,7 @@ enum AssistantActions {
         if let m = a.minutes, m > 0 { item.durationMinutes = m }
         if let p = a.pomodoros, p >= 0 { item.plannedPomodoros = p }
         item.isEvent = a.is_event ?? false
+        item.isStudy = !item.isEvent && (a.is_study ?? false)
         item.group = groupID(a.group, app)
         item.order = (app.data.tasks.map(\.order).min() ?? 1) - 1
         app.data.tasks.append(item)
@@ -280,6 +285,15 @@ enum AssistantQuickCommands {
         }
         if let m = match(s, #"^(?:duplicate|copy)\s+(.+?)(?:\s+(\d+)\s*(?:times|x))?$"#), let r = ref(m[1]) {
             return Array(repeating: AssistantAction(.duplicate, task: r), count: min(max(Int(m[2]) ?? 1, 1), 10))
+        }
+        if let m = match(s, #"^(?:make|mark|set)\s+(.+?)\s+(?:as\s+)?(?:a|an)?\s*(study session|study|due date|deadline|event|task)$"#), let r = ref(m[1]) {
+            var a = AssistantAction(.set_kind, task: r)
+            switch m[2].lowercased() {
+            case "event": a.is_event = true
+            case "study session", "study": a.is_event = false; a.is_study = true
+            default: a.is_event = false; a.is_study = false
+            }
+            return [a]
         }
         if let m = match(s, #"^(?:done|complete|finish|check off)\s+(.+)$"#), let r = ref(m[1]) {
             return [AssistantAction(.complete, task: r)]
@@ -438,11 +452,12 @@ enum AssistantClient {
 
     static let system = """
     You organise a student's to-do list and calendar inside a Pomodoro app. You get the open tasks as lines \
-    "T<n> | title | yyyy-MM-dd HH:mm or no date | length | pomodoros | group | event" and a request. \
+    "T<n> | title | yyyy-MM-dd HH:mm or no date | length | pomodoros | group | event or study session" and a request. \
+    A plain task's date is when it's due (a test, a deadline); study sessions are time blocked out to prepare for one. \
     Always answer by calling apply_changes once, with the smallest set of actions that does what was asked, \
     and a short friendly reply (one sentence) saying what you did. Refer to existing tasks only by their T-number. \
     Dates are yyyy-MM-dd and times HH:mm (24-hour), in the user's local time. To plan several study sessions for one \
-    task, use split (count = total sessions) or duplicate with a date/time per extra session. Don't invent tasks the \
+    task, add_task with is_study true (titled "Study: <task>") at times before its due date, or split / duplicate. Don't invent tasks the \
     user didn't ask for. If the request is unclear or impossible, call apply_changes with no actions and ask one \
     short question in reply.
     """
@@ -453,7 +468,7 @@ enum AssistantClient {
         let action: [String: Any] = [
             "type": "object",
             "additionalProperties": false,
-            "required": ["type", "task", "title", "date", "time", "minutes", "pomodoros", "count", "group", "is_event", "notes"],
+            "required": ["type", "task", "title", "date", "time", "minutes", "pomodoros", "count", "group", "is_event", "is_study", "notes"],
             "properties": [
                 "type": ["type": "string", "enum": AssistantAction.Kind.allCases.map(\.rawValue)],
                 "task": opt("string", "T-number of an existing task (null for add_task)"),
@@ -465,6 +480,7 @@ enum AssistantClient {
                 "count": opt("integer", "split: total number of sessions"),
                 "group": opt("string", "set_group / add_task: group name, \"\" for none"),
                 "is_event": opt("boolean", "set_kind / add_task: true for an event, false for a focus task"),
+                "is_study": opt("boolean", "set_kind / add_task: true for a planned study session, false for a due date"),
                 "notes": opt("string", "set_notes: the new notes"),
             ],
         ]
