@@ -5649,9 +5649,13 @@ struct CardFace: View {
                     if let titleField {
                         titleField.font(compact ? small : .app(size: 13 * scale))
                     } else {
-                        Text(t.title)
-                            .font(compact ? small : .app(size: 13 * scale))
-                            .lineLimit(compact ? 1 : 3)
+                        Group {
+                            if compact {
+                                Text(t.title).font(small).lineLimit(1)
+                            } else {
+                                WordSafeText(text: t.title, size: 13 * scale, lines: 3)
+                            }
+                        }
                             .strikethrough(t.done)
                             .foregroundStyle(t.done ? .secondary : .primary)
                     }
@@ -5762,6 +5766,34 @@ struct JustAdded: ViewModifier {
                 .animation(.easeOut(duration: 0.5), value: on)
                 .allowsHitTesting(false)
         )
+    }
+}
+
+/// Text that wraps only between words: if one word is wider than the space (a narrow calendar column),
+/// the size steps down until the longest word fits, instead of the word being split ("starb/ucks").
+struct WordSafeText: View {
+    let text: String
+    let size: CGFloat
+    var lines = 3
+    @State private var width: CGFloat = 0
+
+    var body: some View {
+        Text(text)
+            .font(.app(size: fitted))
+            .lineLimit(lines)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(GeometryReader { g in
+                Color.clear.onAppear { width = g.size.width }.onChange(of: g.size.width) { _, w in width = w }
+            })
+    }
+
+    var fitted: CGFloat {
+        guard width > 0 else { return size }
+        let font = AppFont.ns(size)
+        let longest = text.split(whereSeparator: \.isWhitespace)
+            .map { (String($0) as NSString).size(withAttributes: [.font: font]).width }.max() ?? 0
+        guard longest > width - 1 else { return size }
+        return max(8, (size * (width - 1) / longest).rounded(.down))
     }
 }
 
