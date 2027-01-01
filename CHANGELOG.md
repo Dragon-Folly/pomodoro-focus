@@ -2,6 +2,14 @@
 
 Newest first. Each entry is labelled **New**, **Improved** or **Fixed**.
 
+## v0.2.1 — 2027-01-01
+
+### Calendar performance
+- **Fixed** — Typing in the calendar's quick-add box lagged badly: every keystroke made the whole calendar lay itself out again (about a third of a second per key). The quick-add row now floats above a fixed slot, so typing never touches the grid below — about 13× less work per keystroke.
+- **Improved** — Calendar cards lay out in one pass: a fixed time line (start time in week columns, full range on the day timeline) instead of trying two layouts each time.
+- **Improved** — Word-safe card titles are decided during layout with nothing stored between passes; in very narrow columns a title ends in "…" rather than splitting a word.
+- **Improved** — The natural-language date reader ("next friday") is created once instead of on every keystroke.
+
 ## v0.2.0 — 2027-01-01
 
 ### Study sessions

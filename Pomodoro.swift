@@ -729,12 +729,15 @@ func parseDay(_ raw: String, now: Date = Date()) -> Date? {
         }
     }
     // fall back to macOS's own natural-language date reader ("Oct 3", "3 October", "next Friday")
-    if let det = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.date.rawValue),
+    if let det = dateDetector,
        let m = det.firstMatch(in: raw, range: NSRange(raw.startIndex..., in: raw)), let d = m.date {
         return cal.startOfDay(for: d)
     }
     return nil
 }
+
+/// macOS's natural-language date reader, made once (creating it is slow).
+let dateDetector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.date.rawValue)
 
 /// Combines the time and date fields. Returns nil date when both are empty; ok=false when something can't be read.
 func parseDue(time: String, day: String, baseDay: Date?, defaultHour: Int) -> (date: Date?, ok: Bool) {
@@ -5716,15 +5719,20 @@ struct CardFace: View {
                 if !compact {
                     let start = t.dueDate.map { $0.formatted(date: .omitted, time: .shortened) }
                     let range = t.dueDate.map { "\($0.formatted(date: .omitted, time: .shortened))–\($0.addingTimeInterval(Double(minutes) * 60).formatted(date: .omitted, time: .shortened))" }
-                    // One line when there's room; in a narrow week column, the start time on its own line.
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 6) {
-                            if showTime, let range { Text(range) }
-                            counts
-                        }
-                        VStack(alignment: .leading, spacing: 2) {
-                            if showTime, let start { Text(start) }
-                            HStack(spacing: 6) { counts }
+                    // One fixed layout (no trial measuring, so the calendar stays quick to lay out):
+                    // on the wide day timeline, the time range and counts on one line; in week and
+                    // "No date" columns, the start time, then the counts.
+                    Group {
+                        if height != nil {
+                            HStack(spacing: 6) {
+                                if showTime, let range { Text(range) }
+                                counts
+                            }
+                        } else {
+                            VStack(alignment: .leading, spacing: 2) {
+                                if showTime, let start { Text(start) }
+                                HStack(spacing: 6) { counts }
+                            }
                         }
                     }
                     .lineLimit(1)
@@ -5828,29 +5836,53 @@ struct JustAdded: ViewModifier {
 
 /// Text that wraps only between words: if one word is wider than the space (a narrow calendar column),
 /// the size steps down until the longest word fits, instead of the word being split ("starb/ucks").
+/// Decided during layout from the space offered (no measuring state, so no extra update passes).
 struct WordSafeText: View {
     let text: String
     let size: CGFloat
     var lines = 3
-    @State private var width: CGFloat = 0
+    static let steps: [CGFloat] = [1, 0.9, 0.8, 0.7]
 
     var body: some View {
-        Text(text)
-            .font(.app(size: fitted))
-            .lineLimit(lines)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(GeometryReader { g in
-                Color.clear.onAppear { width = g.size.width }.onChange(of: g.size.width) { _, w in width = w }
-            })
+        let words: [Substring] = text.split(whereSeparator: { $0.isWhitespace })
+        let word = words.max { $0.count < $1.count }.map { String($0) } ?? text
+        WordFitLayout {
+            ForEach(Self.steps, id: \.self) { f in Text(word).font(.app(size: size * f)).fixedSize().hidden() }
+            ForEach(Self.steps, id: \.self) { f in Text(text).font(.app(size: size * f)).lineLimit(lines) }
+            // Last resort when even the smallest size can't fit the longest word: one line ending in "…".
+            Text(text).font(.app(size: size * 0.9)).lineLimit(1).truncationMode(.tail)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(text)
     }
+}
 
-    var fitted: CGFloat {
-        guard width > 0 else { return size }
-        let font = AppFont.ns(size)
-        let longest = text.split(whereSeparator: \.isWhitespace)
-            .map { (String($0) as NSString).size(withAttributes: [.font: font]).width }.max() ?? 0
-        guard longest > width - 1 else { return size }
-        return max(8, (size * (width - 1) / longest).rounded(.down))
+/// Lays out the first text whose longest word fits the width; the others are put away.
+/// Subviews: n hidden single-word probes, the n full texts (largest first), then a one-line fallback.
+struct WordFitLayout: Layout {
+    /// Index among the full texts (0…n-1), or n for the one-line fallback.
+    func pick(_ subviews: Subviews, _ width: CGFloat?) -> Int {
+        let n = (subviews.count - 1) / 2
+        guard let width, n > 0 else { return 0 }
+        for i in 0..<n where subviews[i].sizeThatFits(.unspecified).width <= width { return i }
+        return n
+    }
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let n = (subviews.count - 1) / 2
+        guard n > 0 else { return .zero }
+        let s = subviews[n + pick(subviews, proposal.width)].sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
+        return CGSize(width: proposal.width ?? s.width, height: s.height)
+    }
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let n = (subviews.count - 1) / 2
+        let chosen = n + pick(subviews, bounds.width)
+        for (i, v) in subviews.enumerated() {
+            if i == chosen {
+                v.place(at: bounds.origin, proposal: ProposedViewSize(width: bounds.width, height: nil))
+            } else {
+                v.place(at: CGPoint(x: bounds.minX, y: bounds.minY), proposal: .zero)
+            }
+        }
     }
 }
 
@@ -6048,16 +6080,23 @@ struct CalendarView: View {
             } else {
                 VStack(spacing: 0) {
                     header
-                    HStack(spacing: 8) {
-                        KindPicker(kind: $newKind)
-                        QuickEntry(placeholder: newKind == .event ? "Event — e.g. “Get groceries =45m”, Tab for time and date"
-                                                : newKind == .study ? "Study session — Tab for time and date"
-                                                : "Task due — Tab for time and date",
-                                   baseDay: cal.startOfDay(for: Date()),
-                                   onSubmit: { title, due in app.addTask(title, due: due, context: .all, kind: newKind) })
-                    }
-                    .padding(.horizontal, 28)
-                    .padding(.bottom, 10)
+                    // The quick-add row floats over a fixed slot, so typing in it never makes the calendar
+                    // below lay itself out again (that made every keystroke slow).
+                    Color.clear
+                        .frame(height: 38 * app.settings.uiScale)
+                        .frame(maxWidth: .infinity)
+                        .overlay {
+                            HStack(spacing: 8) {
+                                KindPicker(kind: $newKind)
+                                QuickEntry(placeholder: newKind == .event ? "Event — e.g. “Get groceries =45m”, Tab for time and date"
+                                                        : newKind == .study ? "Study session — Tab for time and date"
+                                                        : "Task due — Tab for time and date",
+                                           baseDay: cal.startOfDay(for: Date()),
+                                           onSubmit: { title, due in app.addTask(title, due: due, context: .all, kind: newKind) })
+                            }
+                        }
+                        .padding(.horizontal, 28)
+                        .padding(.bottom, 10)
                     Divider()
                     HStack(alignment: .top, spacing: 0) {
                         if mode == "Week" { week } else { month }
@@ -6307,12 +6346,14 @@ struct DayView: View {
                 Spacer()
             }
             .padding(10)
+            Color.clear.frame(height: 38 * app.settings.uiScale).frame(maxWidth: .infinity).overlay {
             HStack(spacing: 8) {
                 KindPicker(kind: $newKind)
                 QuickEntry(placeholder: newKind == .event ? "Event — e.g. “Groceries =45m”, Tab for time"
                                         : newKind == .study ? "Study session — Tab for time" : "Task due — Tab for time",
                            baseDay: day,
                            onSubmit: { title, due in app.addTask(title, due: due, context: .all, kind: newKind) })
+            }
             }
             .padding(.horizontal, 10)
             .padding(.bottom, 8)
