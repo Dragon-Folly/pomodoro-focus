@@ -7,7 +7,7 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 swiftc -O -swift-version 5 -parse-as-library -target "$(uname -m)-apple-macos14.0" \
-  Pomodoro.swift -o "$APP/Contents/MacOS/Pomodoro"
+  Pomodoro.swift Assistant.swift -o "$APP/Contents/MacOS/Pomodoro"
 
 cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

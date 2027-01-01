@@ -321,6 +321,10 @@ struct Settings: Codable, Equatable {
     var shortcuts: [String: String] = [:]
     // Tasks & data
     var defaultDueHour = 17
+    // Assistant (see Assistant.swift). The API key is in the Keychain, not here.
+    var aiModel = "claude-haiku-5-5"
+    var aiEffort = "low"                 // low | medium
+    var aiQuickCommandsFirst = true      // plain commands run on this Mac, free
     var dragModifier = "none"            // none | shift | option | command | control: hold it to drag tasks and views
     // Calendar events
     var eventColor = "#7BC47F"           // soft green
@@ -341,7 +345,7 @@ struct Settings: Codable, Equatable {
 }
 
 enum TaskFilter: Hashable { case today, all, completed, group(UUID), tag(String) }
-enum Page: Hashable { case timer, stats, calendar, journal, notes, coin, tasks(TaskFilter) }
+enum Page: Hashable { case timer, stats, calendar, journal, notes, coin, assistant, tasks(TaskFilter) }
 enum TaskSort: String, CaseIterable {
     case manual = "Your order", priority = "Priority", due = "Due date", created = "Created", title = "Title"
 
@@ -370,6 +374,7 @@ extension Page {
         case .journal: "journal"
         case .notes: "notes"
         case .coin: "coin"
+        case .assistant: "assistant"
         case .tasks(.today): "today"
         case .tasks(.all): "all"
         case .tasks(.completed): "completed"
@@ -386,6 +391,7 @@ extension Page {
         case "journal": self = .journal
         case "notes": self = .notes
         case "coin": self = .coin
+        case "assistant": self = .assistant
         case "today": self = .tasks(.today)
         case "all": self = .tasks(.all)
         case "completed": self = .tasks(.completed)
@@ -404,6 +410,7 @@ extension Page {
         case .journal: "Garden"
         case .notes: "Notes"
         case .coin: "Coin Flip"
+        case .assistant: "Assistant"
         case .tasks(.today): "Today"
         case .tasks(.all): "All Tasks"
         case .tasks(.completed): "Completed"
@@ -420,6 +427,7 @@ extension Page {
         case .journal: "sprout"
         case .notes: "notepad-text"
         case .coin: "coins"
+        case .assistant: "sparkles"
         case .tasks(.today): "sun"
         case .tasks(.all): "list-todo"
         case .tasks(.completed): "circle-check"
@@ -1627,6 +1635,81 @@ final class AppState: ObservableObject {
         }
     }
 
+    // MARK: Duplicating (extra study sessions)
+
+    /// The copy that was just made. It glows softly for a moment so you can see where it went (no popup).
+    @Published var highlighted: UUID?
+
+    /// "Essay" → "Essay (2)", then "(3)"…: the next free number among copies of the same task.
+    func copyTitle(_ title: String) -> String {
+        let base = title.replacingOccurrences(of: #"\s\(\d+\)$"#, with: "", options: .regularExpression)
+        let taken = data.tasks.compactMap { t -> Int? in
+            if t.title == base { return 1 }
+            guard t.title.hasPrefix(base + " ("), t.title.hasSuffix(")") else { return nil }
+            return Int(t.title.dropFirst(base.count + 2).dropLast())
+        }
+        return "\(base) (\((taken.max() ?? 1) + 1))"
+    }
+
+    /// Makes a fresh, unfinished copy of a task: same length, planned pomodoros, group, tags, notes and subtasks.
+    /// `due`: leave it out to put a scheduled copy right after the original; pass a date (or .some(nil)) to choose.
+    /// The copy lands just below the original in your order. Undo-able together with whatever called it.
+    @discardableResult
+    func duplicateTask(_ id: UUID, due: Date?? = nil) -> UUID? {
+        guard let t = data.tasks.first(where: { $0.id == id }) else { return nil }
+        var c = t
+        c.id = UUID()
+        c.title = copyTitle(t.title)
+        c.done = false
+        c.completedAt = nil
+        c.completedPomodoros = 0
+        c.recurrence = .none
+        c.created = Date()
+        c.subtasks = t.subtasks.map { Subtask(title: $0.title, due: $0.due) }
+        let newDue: Date? = due ?? t.dueDate.map { $0.addingTimeInterval(Double(minutes(t)) * 60) }
+        c.dueDate = newDue
+        if let r = t.reminder, let old = t.dueDate, let newDue { c.reminder = r.addingTimeInterval(newDue.timeIntervalSince(old)) } else { c.reminder = nil }
+        c.reminderFired = false
+        let next = data.tasks.map(\.order).filter { $0 > t.order }.min() ?? t.order + 1
+        c.order = (t.order + next) / 2
+        undoable("Duplicate Task") { data.tasks.append(c) }
+        flash(c.id)
+        return c.id
+    }
+
+    func flash(_ id: UUID) {
+        highlighted = id
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
+            if self?.highlighted == id { withAnimation(.easeOut(duration: 0.6)) { self?.highlighted = nil } }
+        }
+    }
+
+    /// Holding ⌥ while dropping on the calendar places a copy instead of moving (the Mac's usual drag-to-copy).
+    var copyKeyHeld: Bool { NSEvent.modifierFlags.contains(.option) }
+
+    /// Tasks dropped on a calendar day: moved there, or with ⌥ held, copied there (same time of day).
+    func dropOnDay(_ ids: [UUID], _ day: Date) {
+        let copy = copyKeyHeld
+        undoable(copy ? "Duplicate Task" : "Move Task") {
+            for id in ids {
+                if copy { duplicateTask(id, due: .some(sameTime(id, on: day))) } else { move(id, toDay: day) }
+            }
+        }
+    }
+
+    /// A task dropped at a time on the day timeline: moved, or with ⌥ held, copied there.
+    func moveOrCopy(_ id: UUID, to date: Date?) {
+        if copyKeyHeld { duplicateTask(id, due: .some(date)) } else { undoable("Move Task") { move(id, to: date) } }
+    }
+
+    /// The task's time of day on another day (or the default hour if it has no time yet).
+    func sameTime(_ id: UUID, on day: Date) -> Date {
+        let cal = Calendar.current
+        let old = data.tasks.first { $0.id == id }?.dueDate
+        let hm = old.map { cal.dateComponents([.hour, .minute], from: $0) } ?? DateComponents(hour: settings.defaultDueHour, minute: 0)
+        return cal.date(bySettingHour: hm.hour ?? 9, minute: hm.minute ?? 0, second: 0, of: day) ?? day
+    }
+
     /// Moves a task to another day, keeping its time of day (and its reminder's offset).
     func move(_ id: UUID, toDay day: Date) {
         guard let i = data.tasks.firstIndex(where: { $0.id == id }) else { return }
@@ -1890,6 +1973,26 @@ final class AppState: ObservableObject {
     func makeMain(_ p: Page) { page = p }
 
     // MARK: Undo
+
+    /// Tasks and groups as they were at one moment, so a batch of changes (like the assistant's) can be taken back.
+    struct Snapshot { let tasks: [TaskItem]; let groups: [TaskGroup] }
+    func snapshot() -> Snapshot { Snapshot(tasks: data.tasks, groups: data.groups) }
+
+    /// Takes back what changed between `before` and `after`: only those tasks are restored (copies made are removed,
+    /// deleted ones come back), so anything else that happened since stays.
+    func revert(from after: Snapshot, to before: Snapshot) {
+        let then = Dictionary(after.tasks.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let old = Set(before.tasks.map(\.id))
+        let changed = before.tasks.filter { then[$0.id] != $0 }
+        let added = Set(after.tasks.map(\.id).filter { !old.contains($0) })
+        var t = data.tasks
+        t.removeAll { added.contains($0.id) }
+        for o in changed {
+            if let i = t.firstIndex(where: { $0.id == o.id }) { t[i] = o } else { t.append(o) }
+        }
+        data.tasks = t
+        if after.groups != before.groups { data.groups = before.groups }
+    }
 
     /// Makes a change to tasks and groups that ⌘Z can take back (and ⇧⌘Z redo). Nested calls count as one.
     func undoable(_ name: String, _ change: () -> Void) {
@@ -2255,6 +2358,7 @@ struct AppCommands: Commands {
             Button("Statistics") { app.focusMode = false; app.page = .stats }.keyboardShortcut(key(.stats))
             Button("Garden") { app.focusMode = false; app.page = .journal }.keyboardShortcut(key(.garden))
             Button("Notes") { app.focusMode = false; app.page = .notes }.keyboardShortcut(key(.notes))
+            Button("Assistant") { app.focusMode = false; app.page = .assistant }
             Divider()
         }
     }
@@ -2372,6 +2476,8 @@ struct RootView: View {
                             .padding(.horizontal, 28)
                             .padding(.top, 6)
                             .frame(height: 58 * app.settings.uiScale)
+                            .frame(maxWidth: .infinity)
+                            .background(app.page == .timer ? Color.clear : Color(nsColor: .windowBackgroundColor))
                         }
                         .onPreferenceChange(PaneItemCountKey.self) { n in mainHasControls = n > 0 }
                         .animation(app.settings.reduceMotion ? nil : .easeOut(duration: 0.14), value: app.page)
@@ -2460,6 +2566,7 @@ struct PageContent: View {
         case .calendar: CalendarView()
         case .journal: JournalView()
         case .coin: CoinFlipView()
+        case .assistant: AssistantView()
         case .tasks(let f): TaskListView(filter: f)
         }
     }
@@ -2781,6 +2888,7 @@ struct Sidebar: View {
                     item("Today", "sun", .tasks(.today), badge: count(.today))
                     item("All Tasks", "list-todo", .tasks(.all), badge: count(.all), overdue: app.overdueCount)
                     item("Completed", "circle-check", .tasks(.completed))
+                    item("Assistant", "sparkles", .assistant)
                     if !compact {
                         header("Groups")
                         ForEach(app.data.groups) { g in groupRow(g, badge: count(.group(g.id))) }
@@ -4779,6 +4887,7 @@ struct TaskRow: View {
                     Button(g.name) { app.place([t.id], in: .all, toGroup: g.id, before: nil, shown: [], reorder: false) }
                 }
             }
+            Button("Duplicate") { app.duplicateTask(t.id) }
             Button("Add to Calendar App") { app.addToCalendar([t]) }.disabled(t.dueDate == nil)
             Divider()
             Button("Delete", role: .destructive) { app.deleteTask(t.id) }
@@ -4982,6 +5091,9 @@ struct TaskListView: View {
                     .help("Sort order — dragging a task switches to your own order")
                     .fixedSize()
                 if filter != .completed { Toggle("Show done", isOn: $showDone).fixedSize() }
+                Button { app.openSide(.assistant) } label: { Label("Assistant", lucide: "sparkles", size: 16) }
+                    .help("Open the assistant beside this list")
+                    .disabled(app.sidePanes.contains(.assistant) || app.page == .assistant)
                 Menu { moreItems(items) } label: { Label("More", lucide: "circle-ellipsis", size: 16) }
                     .menuStyle(.borderlessButton)
                     .menuIndicator(.hidden)
@@ -5235,6 +5347,7 @@ struct DropRow<Content: View>: View {
             .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .fill(app.selectedTasks.contains(id) ? Color.accentColor.opacity(0.18) : Color.primary.opacity(hover ? 0.045 : 0)))
             .onHover { hover = $0 }
+            .modifier(JustAdded(id: id))
             .background(GeometryReader { g in
                 Color.clear.onAppear { height = g.size.height }.onChange(of: g.size.height) { _, h in height = h }
             })
@@ -5456,6 +5569,7 @@ struct CompactTaskLine: View {
         .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Color.accentColor.opacity(selected ? 0.2 : 0)))
         .contentShape(Rectangle())
         .simultaneousGesture(TapGesture().onEnded { selectionClick(app, t.id) })
+        .modifier(JustAdded(id: t.id, radius: 5))
         .modifier(SystemDrag(enabled: app.settings.dragModifier == "none" || gate.held,
                              payload: { app.dragPayload(task: t.id) },
                              preview: DragChip(title: app.selectedTasks.count > 1 && selected ? "\(app.selectedTasks.count) tasks" : t.title,
@@ -5463,6 +5577,7 @@ struct CompactTaskLine: View {
         .contextMenu {
             Button(t.done ? "Mark Not Done" : "Mark Done") { app.toggleDone(t.id) }
             Button("Focus on This") { app.startTask(t.id) }.disabled(t.done || t.isEvent)
+            Button("Duplicate") { app.duplicateTask(t.id) }
             Divider()
             Button("Delete", role: .destructive) { app.deleteTask(t.id) }
         }
@@ -5591,6 +5706,7 @@ struct TaskCard: View {
                             scale: app.settings.uiScale, compact: compact, showTime: showTime, height: height,
                             titleField: renaming ? AnyView(RenameField(id: t.id, active: $renaming).environmentObject(app)) : nil)
         face
+            .modifier(JustAdded(id: t.id, radius: 6))
             .contentShape(Rectangle())
             .onTapGesture(count: 2) { renaming = true }
             .popover(isPresented: $quickEdit, arrowEdge: .trailing) {
@@ -5606,6 +5722,7 @@ struct TaskCard: View {
                 Button(t.done ? "Mark Not Done" : "Mark Done") { app.toggleDone(t.id) }
                 Button(t.isEvent ? "Make Focus Task" : "Make Event") { app.binding(for: t.id).wrappedValue.isEvent.toggle() }
                 if !t.isEvent { Button("Focus on This") { app.startTask(t.id) } }
+                Button("Duplicate") { app.duplicateTask(t.id) }
                 Button("Remove Date") { app.undoable("Remove Date") { app.move(t.id, to: nil) } }.disabled(t.dueDate == nil)
                 Divider()
                 Button("Delete", role: .destructive) { app.deleteTask(t.id) }
@@ -5628,6 +5745,23 @@ struct SystemDrag<Preview: View>: ViewModifier {
         } else {
             content
         }
+    }
+}
+
+/// A fresh copy glows softly for a moment, so it's clear a new one was added and where.
+struct JustAdded: ViewModifier {
+    @EnvironmentObject var app: AppState
+    let id: UUID
+    var radius: CGFloat = 8
+    func body(content: Content) -> some View {
+        let on = app.highlighted == id
+        content.overlay(
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .strokeBorder(Color.accentColor.opacity(on ? 0.7 : 0), lineWidth: 1.5)
+                .background(RoundedRectangle(cornerRadius: radius, style: .continuous).fill(Color.accentColor.opacity(on ? 0.08 : 0)))
+                .animation(.easeOut(duration: 0.5), value: on)
+                .allowsHitTesting(false)
+        )
     }
 }
 
@@ -5662,7 +5796,7 @@ struct TimelineDrop: DropDelegate {
             _ = p.loadObject(ofClass: NSString.self) { obj, _ in
                 if let s = obj as? String {
                     let ids = droppedIDs([s])
-                    DispatchQueue.main.async { app.undoable("Move Task") { for id in ids { perform(id, y) } } }
+                    DispatchQueue.main.async { app.undoable(app.copyKeyHeld ? "Duplicate Task" : "Move Task") { for id in ids { perform(id, y) } } }
                 }
             }
         }
@@ -5960,7 +6094,7 @@ struct DayColumn: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(targeted ? Color.accentColor.opacity(0.14) : (cal.isDateInWeekend(day) ? Color.secondary.opacity(0.05) : Color.clear))
         .dropDestination(for: String.self) { items, _ in
-            app.undoable("Move Task") { for id in droppedIDs(items) { app.move(id, toDay: day) } }
+            app.dropOnDay(droppedIDs(items), day)
             return true
         } isTargeted: { targeted = $0 }
     }
@@ -6002,7 +6136,7 @@ struct MonthCell: View {
         .background(targeted ? Color.accentColor.opacity(0.14) : (inMonth ? Color.clear : Color.secondary.opacity(0.05)))
         .contentShape(Rectangle())
         .dropDestination(for: String.self) { items, _ in
-            app.undoable("Move Task") { for id in droppedIDs(items) { app.move(id, toDay: day) } }
+            app.dropOnDay(droppedIDs(items), day)
             return true
         } isTargeted: { targeted = $0 }
     }
@@ -6200,13 +6334,11 @@ struct DayView: View {
         DragGesture(minimumDistance: 3, coordinateSpace: .named("timeline"))
             .onChanged { v in moving = (b.id, v.translation.height, v.location.x > timelineWidth - 2) }
             .onEnded { v in
-                app.undoable("Move Task") {
-                    if v.location.x > timelineWidth - 2 {
-                        app.move(b.id, to: nil)
-                    } else {
-                        let s = movedStart(b, dy: v.translation.height)
-                        app.move(b.id, to: cal.date(bySettingHour: s / 60, minute: s % 60, second: 0, of: day))
-                    }
+                if v.location.x > timelineWidth - 2 {
+                    app.moveOrCopy(b.id, to: nil)
+                } else {
+                    let s = movedStart(b, dy: v.translation.height)
+                    app.moveOrCopy(b.id, to: cal.date(bySettingHour: s / 60, minute: s % 60, second: 0, of: day))
                 }
                 moving = nil
             }
@@ -6330,7 +6462,7 @@ struct DayView: View {
                         hover: { dropHoverY = $0 },
                         perform: { id, dropY in
                             let s = min(max(0, snap(Double(dropY / hourH * 60))), 24 * 60 - step)
-                            app.move(id, to: cal.date(bySettingHour: s / 60, minute: s % 60, second: 0, of: day))
+                            app.moveOrCopy(id, to: cal.date(bySettingHour: s / 60, minute: s % 60, second: 0, of: day))
                         }))
                 }
                 .onAppear { proxy.scrollTo(scrollTarget(items), anchor: .top) }
@@ -7444,6 +7576,7 @@ struct SettingsView: View {
             JournalSettings().tabItem { Label("Journal", lucide: "sprout", size: 20) }
             AppearanceSettings().tabItem { Label("Appearance", lucide: "palette", size: 20) }
             ShortcutSettings().tabItem { Label("Shortcuts", lucide: "keyboard", size: 20) }
+            AssistantSettings().tabItem { Label("Assistant", lucide: "sparkles", size: 20) }
             DataSettings().tabItem { Label("Data", lucide: "hard-drive", size: 20) }
         }
         .frame(width: 680, height: 600)
